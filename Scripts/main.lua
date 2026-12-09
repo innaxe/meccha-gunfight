@@ -601,38 +601,55 @@ local function isGunComp(pawn, c)
     return valid(parent) and addr(parent) == addr(pawn.Mesh)   -- props held in the body's hands
 end
 
+-- GF.gunHidden[body address] = {name = the body's object name, set = {[component name] = true}}.
+-- Only names are kept, never the components: a component wrapper kept past its body's end points at
+-- freed memory, and GetFName on it crashed the game (v16 test, FName lookup on a garbage index).
+-- The body's name guards against a new body at a reused address.
+local function isFirstPerson(c)
+    local n = c:GetFName():ToString()
+    if n == "LocalViewBody" then return true end
+    local p = c:GetAttachParent()
+    return valid(p) and p:GetFName():ToString() == "LocalViewBody"
+end
 local function setGunVisible(pawn, on)
+    if not valid(pawn) then return end
     local a = addr(pawn)
+    local pname = pawn:GetFName():ToString()
+    local rec = GF.gunHidden[a]
+    if rec and rec.name ~= pname then rec = nil; GF.gunHidden[a] = nil end
+    MeshCompCls = valid(MeshCompCls) and MeshCompCls or StaticFindObject("/Script/Engine.MeshComponent")
     if on then
+        if not rec then return end
         -- the first-person arms only while the camera is first person (the game hides them in third
         -- person); skipped ones stay listed, and the tick shows them once the view is first person again
         local fps = true
         pcall(function() fps = pawn.CurrentViewMode:ToString() == "FPS" end)
         local keep = {}
-        for _, c in ipairs(GF.gunHidden[a] or {}) do
-            pcall(function()
-                if not valid(c) then return end
-                local n = c:GetFName():ToString()
-                local p = c:GetAttachParent()
-                local firstPerson = n == "LocalViewBody" or (valid(p) and p:GetFName():ToString() == "LocalViewBody")
-                if fps or not firstPerson then c:SetVisibility(true, false) else keep[#keep + 1] = c end
-            end)
-        end
-        GF.gunHidden[a] = #keep > 0 and keep or nil
+        pcall(function()
+            for _, c in ipairs(pawn:K2_GetComponentsByClass(MeshCompCls)) do
+                c = c:get()
+                local n = valid(c) and c:GetFName():ToString()
+                if n and rec.set[n] and not c:IsVisible() then
+                    if fps or not isFirstPerson(c) then c:SetVisibility(true, false) else keep[n] = true end
+                end
+            end
+        end)
+        GF.gunHidden[a] = next(keep) and {name = pname, set = keep} or nil
         return
     end
-    MeshCompCls = valid(MeshCompCls) and MeshCompCls or StaticFindObject("/Script/Engine.MeshComponent")
-    local list = GF.gunHidden[a] or {}
+    rec = rec or {name = pname, set = {}}
     pcall(function()
         for _, c in ipairs(pawn:K2_GetComponentsByClass(MeshCompCls)) do
             c = c:get()
-            if c:IsVisible() and isGunComp(pawn, c) then
-                c:SetVisibility(false, false); list[#list + 1] = c
-                if GF.debug then log("hid " .. c:GetFName():ToString()) end
+            if valid(c) and c:IsVisible() and isGunComp(pawn, c) then
+                c:SetVisibility(false, false)
+                local n = c:GetFName():ToString()
+                rec.set[n] = true
+                if GF.debug then log("hid " .. n) end
             end
         end
     end)
-    GF.gunHidden[a] = list
+    GF.gunHidden[a] = rec
 end
 
 local function setAmmo(pawn, canShoot)
@@ -840,7 +857,7 @@ local function kill(victim, shooter)
         if not valid(vps) then pcall(function() vps = victim.LastMyPlayerState end) end
         if valid(gs) and valid(sps) and valid(vps) then gs:KillLog(sps, vps); logged = true end   -- kill feed + score on every machine
     end) end
-    if not logged then pcall(function() addKill(nameOf(shooter.PlayerState)) end) end   -- bots: counted on the host only
+    if not logged then pcall(function() addKill(hasPS(shooter) and nameOf(shooter.PlayerState) or "BOT") end) end   -- bots: counted on the host only
     -- out for the rest of the round (no respawn): a moment on the ground, then the game's own spectator
     -- watching the others (as a found hider in the normal game: click = next player). The body stays,
     -- the game hides it 4 s after the ragdoll; bodies are cleared when the round is over.
@@ -893,6 +910,7 @@ GF.hostTeams = GF.hostTeams or {}    -- host: the real teams [player key]
 GF.botTeam = GF.botTeam or {}        -- host: [bot body address] = team
 GF.teamMarked = GF.teamMarked or {}  -- every machine: [body address] = the team colour painted on it here
 GF.gunVis = GF.gunVis or {}          -- every machine: [body address] = false while its gun is hidden here
+GF.npHidden = GF.npHidden or {}      -- every machine: [body address] = first seen without a player (ms) / true = tag hidden
 
 local function bodyKey(h) local ps; pcall(function() ps = h.PlayerState end); return keyOf(ps) end
 function myKey() local pc = localPC(); local k = 0; if valid(pc) then pcall(function() k = keyOf(pc.PlayerState) end) end; return k end
@@ -1145,7 +1163,7 @@ local function teamHit(shooter, victim)
     -- no game KillLog here: the victim stays in the round (KillLog belongs to the game's "found")
     if vk > 0 and sk > 0 then teamSend(vk, sk)                       -- every machine: a point for the shooter
     else
-        pcall(function() addKill(nameOf(shooter.PlayerState)) end)    -- a bot in it: the host's board only
+        pcall(function() addKill(hasPS(shooter) and nameOf(shooter.PlayerState) or "BOT") end)    -- a bot in it: the host's board only
         if vk > 0 then teamSend(vk, true) end
     end
     countSend()
@@ -1357,7 +1375,8 @@ local function updateVisibility(myPawn)
             local hide = GF.phase == HIDE and not mine
             local ok, cur = pcall(function() return h.bHidden end)
             if ok and cur ~= hide then pcall(function() h:SetActorHiddenInGame(hide) end) end
-            if not mine then setNameplates(h, GF.phase == IDLE or (mt ~= nil and teamOf(h) == mt)) end
+            -- a body without a player (a bot) never shows the game's tag: it reads "sample nameplate"
+            if not mine then setNameplates(h, hasPS(h) and (GF.phase == IDLE or (mt ~= nil and teamOf(h) == mt))) end
         end
     end
 end
@@ -1412,7 +1431,26 @@ end
 local function setFontSize(tb, size)
     pcall(function() local f = tb.Font; f.Size = size; tb:SetFont(f) end)
 end
+-- the game's UI font with its black outline (the game's big texts: MainFont, outline 3), so the mod's
+-- texts look like the game's own; stays Roboto if the font is not loaded
+local GAME_FONT = "/Game/UI/NotoFonts/MainFont.MainFont"
+local function gameFont(tb, size, outline)
+    local font = StaticFindObject(GAME_FONT)
+    if not valid(font) then setFontSize(tb, size); return false end
+    local ok = pcall(function()
+        local f = tb.Font
+        f.FontObject = font
+        f.TypefaceFontName = FName("Default")
+        f.Size = size
+        f.OutlineSettings.OutlineSize = outline
+        f.OutlineSettings.OutlineColor = {R = 0, G = 0, B = 0, A = 1}
+        tb:SetFont(f)
+    end)
+    if not ok then setFontSize(tb, size) end
+    return ok
+end
 
+local ROWS = 11      -- scoreboard rows (top right): the 11th ends above the game's chat icon
 local function makeHud()
     local UW, WT = StaticFindObject("/Script/UMG.UserWidget"), StaticFindObject("/Script/UMG.WidgetTree")
     local CP, TB, PB = StaticFindObject("/Script/UMG.CanvasPanel"), StaticFindObject("/Script/UMG.TextBlock"), StaticFindObject("/Script/UMG.ProgressBar")
@@ -1422,28 +1460,31 @@ local function makeHud()
     w.WidgetTree = StaticConstructObject(WT, w, FName("GF_WT2"))
     local cv = StaticConstructObject(CP, w.WidgetTree, FName("GF_Root2"))
     w.WidgetTree.RootWidget = cv
-    local function text(name, x, y, size)
+    local function text(name, x, y, size, outline)
         local t = StaticConstructObject(TB, w.WidgetTree, FName(name))
         local s = cv:AddChildToCanvas(t); s:SetAutoSize(true); s:SetPosition({X = x, Y = y})
-        if size then setFontSize(t, size) end
+        if size and not gameFont(t, size, outline or 2) then
+            -- Roboto: a drop shadow instead of the outline
+            pcall(function() t:SetShadowOffset({X = 1.5, Y = 1.5}); t:SetShadowColorAndOpacity({R = 0, G = 0, B = 0, A = 0.85}) end)
+        end
         return t, s
     end
     local bar = StaticConstructObject(PB, w.WidgetTree, FName("GF_HPBar2"))
     bar:SetFillColorAndOpacity({R = 0.9, G = 0.1, B = 0.1, A = 1.0})
-    local s1 = cv:AddChildToCanvas(bar); s1:SetPosition({X = 60, Y = 985}); s1:SetSize({X = 420, Y = 30})
-    local hpText = text("GF_HPText2", 66, 948)
-    local hint = text("GF_Hint2", 60, 1028, 18)
+    -- a dark see-through track instead of the engine's plain grey one
+    pcall(function() bar.WidgetStyle.BackgroundImage.TintColor = {SpecifiedColor = {R = 0, G = 0, B = 0, A = 0.45}, ColorUseRule = 0} end)
+    local s1 = cv:AddChildToCanvas(bar); s1:SetPosition({X = 60, Y = 972}); s1:SetSize({X = 420, Y = 26})
+    local hpText = text("GF_HPText2", 64, 934, 24, 2)
+    local hint = text("GF_Hint2", 60, 1004, 17, 2)
     hint:SetText(FText("[E] DODGE POSE"))
-    local ver = text("GF_Ver", 12, 1056, 13)
-    pcall(function() ver:SetShadowOffset({X = 1, Y = 1}); ver:SetShadowColorAndOpacity({R = 0, G = 0, B = 0, A = 0.85}) end)
+    local ver = text("GF_Ver", 12, 1052, 14, 1)
     pcall(function() ver:SetColorAndOpacity({SpecifiedColor = {R = 0.85, G = 0.85, B = 0.85, A = 0.9}, ColorUseRule = 0}) end)
-    local phase, ps = text("GF_Phase", 0, 215, 26)
+    local phase, ps = text("GF_Phase", 0, 212, 28, 3)
     pcall(function() ps:SetAnchors({Minimum = {X = 0.5, Y = 0}, Maximum = {X = 0.5, Y = 0}}); ps:SetAlignment({X = 0.5, Y = 0}) end)
     local rows = {}
-    for i = 1, 13 do
-        local t, ts = text("GF_Row" .. i, -24, 16 + (i - 1) * 27, 17)
+    for i = 1, ROWS do
+        local t, ts = text("GF_Row" .. i, -24, 16 + (i - 1) * 24, 18, 2)
         pcall(function() ts:SetAnchors({Minimum = {X = 1, Y = 0}, Maximum = {X = 1, Y = 0}}); ts:SetAlignment({X = 1, Y = 0}) end)
-        pcall(function() t:SetShadowOffset({X = 1.5, Y = 1.5}); t:SetShadowColorAndOpacity({R = 0, G = 0, B = 0, A = 0.85}) end)
         rows[i] = t
     end
     local score = rows[1]
@@ -1531,8 +1572,9 @@ local function updateHud(pawn, pc)
             if GF.boom and t < GF.boom.untilMs then b = "BOOM!  " .. GF.boom.name .. " IS OUT"
             elseif GF.bombState == 1 and holder then b = "YOU HAVE THE BOMB  " .. clockOf((GF.bombEnd or t) - t) .. "  -  SHOOT SOMEONE!"
             elseif GF.bombState == 1 then b = "BOMB: " .. (GF.bombKey > 0 and nameOf(psByKey(GF.bombKey)) or "BOT") .. "  " .. clockOf((GF.bombEnd or t) - t) .. "  -  RUN!"
-            else b = "NEXT BOMB IN " .. clockOf((GF.bombNext or t) - t) end
-            phaseText = out and ("YOU ARE OUT  -  " .. b) or b
+            elseif (GF.bombNext or t) - t > 0 then b = "NEXT BOMB IN " .. clockOf(GF.bombNext - t)
+            else b = "NEXT BOMB SOON" end
+            if out then b = b:gsub("  %-  RUN!$", ""); phaseText = "YOU ARE OUT  -  " .. b else phaseText = b end
         elseif kind == KIND_TEAM then
             local c = GF.teamCount or {0, 0}
             if GF.teamFlash and t < GF.teamFlash and mt then phaseText = "PAINTED OVER!  YOU ARE " .. TEAM_NAMES[mt] .. " NOW"
@@ -1542,12 +1584,28 @@ local function updateHud(pawn, pc)
     elseif GF.phase == ENDP then phaseText = "WINNER: " .. (GF.winner or "?")
     elseif GF.updateMsg then
         phaseText = GF.updateMsg
-    elseif GF.modeOn then
-        phaseText = "GAME MODE: " .. (KIND_NAMES[kind] or "GUNFIGHT")
-    elseif host and modeMsg then
-        phaseText = "GAME MODE: NORMAL"
     end
     setText("phase", h.phase, phaseText)
+    -- the game's mode name (bottom right) says the mod's mode while it is on; looked up again each
+    -- time (a kept widget could outlive its screen), every 2 s
+    if GF.inRoom and t >= (h.explainAt or 0) then
+        h.explainAt = t + 2000
+        local want = GF.modeOn and ({[0] = "Gunfight", [1] = "Paint Bomb", [2] = "Color War"})[kind] or nil
+        if want or h.explainSet then
+            for _, x in ipairs(FindAllOf("WBP_CompressTextBlock_C") or {}) do
+                if valid(x) and x:GetFName():ToString():find("GameModeExplain", 1, true) then
+                    pcall(function()
+                        local tb = x.TextBlock
+                        if not valid(tb) then return end
+                        if want then
+                            if tb:GetText():ToString() ~= want then tb:SetText(FText(want)) end
+                        else x:UpdateTextIndex(x.CompressedTextIndex) end    -- the game's own name again
+                    end)
+                end
+            end
+            h.explainSet = want ~= nil
+        end
+    end
     -- scoreboard: Gunfight / Paint Bomb = kills, me in green, the bomb holder in orange;
     -- Color War = the two colours with their players
     local lines = {}
@@ -1568,17 +1626,21 @@ local function updateHud(pawn, pc)
             local c = GF.teamCount or {0, 0}
             for tm = 1, 2 do
                 local col = tm == 1 and "r" or "b"
-                if #lines < 13 then lines[#lines + 1] = {t = TEAM_NAMES[tm] .. "  " .. c[tm], c = col} end
+                if #lines < ROWS then lines[#lines + 1] = {t = TEAM_NAMES[tm] .. "  " .. c[tm], c = col} end
+                local shown = 0
                 for _, e in ipairs(list) do
-                    if GF.teams[e.key] == tm and #lines < 13 then
-                        lines[#lines + 1] = {t = e.n .. (e.n == myName and " (you)" or "") .. "   " .. e.k, c = col}
+                    if GF.teams[e.key] == tm then
+                        shown = shown + 1
+                        if #lines < ROWS then lines[#lines + 1] = {t = e.n .. (e.n == myName and " (you)" or "") .. "   " .. e.k, c = col} end
                     end
                 end
+                local bots = (c[tm] or 0) - shown        -- the rest of the colour has no player: bots
+                if bots > 0 and #lines < ROWS then lines[#lines + 1] = {t = bots == 1 and "BOT" or (bots .. " BOTS"), c = col} end
             end
         else
             lines[1] = {t = "KILLS", c = "w"}
             for i, e in ipairs(list) do
-                if i > 12 then break end
+                if i > ROWS - 1 then break end
                 local me = e.n == myName
                 local bomb = kind == KIND_BOMB and GF.phase == FIGHT and GF.bombState == 1 and e.key > 0 and e.key == GF.bombKey
                 lines[#lines + 1] = {t = e.n .. (me and " (you)" or "") .. "   " .. e.k .. (bomb and "   BOMB" or ""), c = bomb and "o" or (me and "g" or "w")}
@@ -1772,6 +1834,7 @@ local function spawnBot(world, start)
     local bt = {pawn = b}
     GF.bots[#GF.bots + 1] = bt
     GF.botSet[addr(b)] = bt
+    setNameplates(b, false)     -- a bot has no player: the game's tag would read "sample nameplate"
     if GF.phase == HIDE then
         paintAll(b, channel({R = math.random() * 0.5, G = math.random() * 0.5, B = math.random() * 0.5}))
     end
@@ -2193,6 +2256,7 @@ local function showMode(w, b, runBasic)
     end
     b.OptionIndex = GUN_IDX
     b:Update(false)
+    pcall(function() b:UpdateUnderBoxColor() end)   -- the dot under the mode name: the mod's one
 end
 -- Never touch CompressOptionTexts/UpdateOptions: rebuilding the box with 6 entries crashes the
 -- game. Appending to StringOptions only is safe. A newly opened board is filled in by the game
@@ -2213,6 +2277,8 @@ local function boardTick(host)
         GF.entryKind, GF.entryPanel = k, GF.panel
         -- the arrows go round (right past the last entry = the first): stepping through the mod's modes needs it
         pcall(function() if not b.bLoopOptions then b.bLoopOptions = true end end)
+        -- one dot per entry under the name (the game's own AddUnderBars: rebuilds them from StringOptions)
+        pcall(function() b:AddUnderBars() end)
     elseif n < GUN_IDX then return end
     local idx = b.OptionIndex
     if GF.panelIdx == nil then
@@ -2313,7 +2379,7 @@ function GF.Tick()
         GF.lowSince = nil; GF.maxAlive = 0; GF.track = {}; GF.armFail = {}; GF.ptCache = nil; GF.nextAnchor = nil
         GF.modeOn = false; GF.hostDecided = nil; GF.lastMain = nil; GF.panel = nil; GF.fightText = nil
         GF.bomb = nil; GF.bombState = 0; GF.bombKey = 0; GF.teams = {}; GF.hostTeams = {}; GF.botTeam = {}
-        GF.teamMarked = {}; GF.teamCount = nil; GF.gunVis = {}
+        GF.teamMarked = {}; GF.teamCount = nil; GF.gunVis = {}; GF.npHidden = {}
         return
     end
     GF.settle = (GF.settle or 0) + 1
@@ -2379,6 +2445,11 @@ function GF.Tick()
             if GF.phase ~= IDLE then applySize(h) end
             local a = addr(h)
             alive[a] = true
+            if GF.npHidden[a] ~= true then
+                if hasPS(h) then GF.npHidden[a] = nil
+                elseif not GF.npHidden[a] then GF.npHidden[a] = t
+                elseif t - GF.npHidden[a] > 3000 then setNameplates(h, false); GF.npHidden[a] = true end
+            end
             -- host: how fast each gun body moves (for the lag check of a hit); a jump (new body) is not a move
             if track then
                 local l, tr = locOf(h), GF.track[a]
@@ -2397,6 +2468,9 @@ function GF.Tick()
     end
     for a in pairs(GF.hits) do if not alive[a] then GF.hits[a] = nil end end
     for a in pairs(GF.track) do if not alive[a] then GF.track[a] = nil end end
+    for a in pairs(GF.gunHidden) do if not alive[a] then GF.gunHidden[a] = nil end end
+    for a in pairs(GF.npHidden) do if not alive[a] then GF.npHidden[a] = nil end end
+    for a in pairs(GF.ammoSaved) do if not alive[a] then GF.ammoSaved[a] = nil end end
     -- Paint Bomb: only the holder's gun shows (every machine, the other bodies; mine is above)
     if GF.kind == KIND_BOMB or next(GF.gunVis) then
         local myA = pawn and addr(pawn)
@@ -2414,6 +2488,14 @@ function GF.Tick()
     updateVisibility(pawn)
     if GF.phase == FIGHT or GF.phase == ENDP then linkHusks() elseif GF.phase == IDLE and next(GF.linked) then GF.linked = {} end
     updateHud(pawn, pc)
+    -- every machine, mod rooms: back in a body (a match ended while I was watching) but the game's
+    -- "Spectating" bar is still on screen: take it off (the game leaves it when its match ends early)
+    if GF.modeOn and valid(pawn) and not isSpectator(pawn) and msNow() >= (GF.specUiAt or 0) then
+        GF.specUiAt = msNow() + 1000
+        for _, w in ipairs(FindAllOf("WBP_Spectate_cLeon_C") or {}) do
+            if valid(w) then pcall(function() if w:IsInViewport() then w:RemoveFromParent(); log("spectate bar removed") end end) end
+        end
+    end
     if #GF.bots > 0 then tickBots() end
     GF.crumbTick = (GF.crumbTick or 0) + 1
     if GF.phase ~= IDLE and GF.crumbTick % 10 == 0 and GF.amServer then recordCrumbs() end
@@ -2480,6 +2562,16 @@ function GF.Tick()
                 local ps; pcall(function() ps = pick.PlayerState end)
                 if not valid(ps) then pcall(function() ps = pc.PlayerState end) end
                 pcall(function() pawn:SpectateTargetChange(ps, pick) end)
+            end
+        end
+        -- watching a bot: the bar under the screen shows the PlayerState that stands in (mine) - say BOT
+        local tg; pcall(function() tg = pawn.SpectateTarget end)
+        if valid(tg) and not hasPS(tg) then
+            for _, w in ipairs(FindAllOf("WBP_Spectate_cLeon_C") or {}) do
+                if valid(w) then pcall(function()
+                    local u = w.UserNameWidget
+                    if w:IsInViewport() and valid(u) and u:GetText():ToString() ~= "BOT" then u:SetText(FText("BOT")) end
+                end) end
             end
         end
     end
@@ -2601,4 +2693,4 @@ function GF.checkUpdate()
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v16 (review fixes: bomb follows a body swap, FPS arms come back, Color War points without KillLog; v15: mode on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
+log("loaded v17 (crash fix: no kept component objects; the game's font on the mod texts; bots without name tags; board dots; mode name bottom right; spectate bar off after a match, BOT when watching a bot; Color War board lists bots; v16: review fixes; v15: mode on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
