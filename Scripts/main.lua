@@ -1234,50 +1234,56 @@ end
 -- The game only knows modes 0-4, so underneath it stays Basic (1); the board shows Gunfight while
 -- the mod is on. Picking any other mode turns the mod off (normal game).
 local GUN_IDX = 5
-local MODE_EVT = "/Game/UI/cLeon/WBP_cLeonGameSettings.WBP_cLeonGameSettings_C:BndEvt__WBP_cLeonGameSettings_WBP_NavOptionBox_GameMode_K2Node_ComponentBoundEvent_5_OnValueChangedEvent__DelegateSignature"
+local MODE_FN = "BndEvt__WBP_cLeonGameSettings_WBP_NavOptionBox_GameMode_K2Node_ComponentBoundEvent_5_OnValueChangedEvent__DelegateSignature"
+-- the open settings panel and its Game Mode box. Every opening builds a new panel; old ones stay
+-- around hidden, so only the one in the viewport counts.
 local function modeBox()
-    local w = FindFirstOf("WBP_cLeonGameSettings_C")
-    if not valid(w) then return nil end
-    local b; pcall(function() b = w.WBP_NavOptionBox_GameMode end)
-    return valid(b) and b or nil
+    for _, w in ipairs(FindAllOf("WBP_cLeonGameSettings_C") or {}) do
+        local b, shown; pcall(function() b = w.WBP_NavOptionBox_GameMode; shown = w:IsInViewport() end)
+        if shown and valid(w) and valid(b) then return w, b end
+    end
+    return nil
 end
-local function realBasic()
-    GF.modeSetting = true
-    pcall(function() gameMode():SetGameModeIndex(1) end)
-    later(800, function() GF.modeSetting = false end)
+-- show "Gunfight" with Basic's rows: run the game's own mode handler on Basic (rows + real mode
+-- Basic), then put the box on Gunfight without firing an event
+local function showGunfight(w, b, runBasic)
+    if runBasic then
+        b.OptionIndex = 1
+        w[MODE_FN](w)
+    end
+    b.OptionIndex = GUN_IDX
+    b:Update(false)
 end
-local function pickedMode(idx)
-    if not amHost() or idx == nil then return end
-    if idx == GUN_IDX then GF.SetMode(true); realBasic()
-    else GF.SetMode(false) end
-end
-hook(MODE_EVT, function()
-    if GF.modeSetting then return end           -- our own change bouncing back
-    local b = modeBox(); if not b then return end
-    local idx; pcall(function() idx = b.OptionIndex end)
-    GF.modePick = idx                            -- the tick leaves the box alone until this is handled
-    later(60, function() GF.modePick = nil; pickedMode(idx) end)
-end)
+-- Never touch CompressOptionTexts/UpdateOptions: rebuilding the box with 6 entries crashes the
+-- game. Appending to StringOptions only is safe. A newly opened board is filled in by the game
+-- (it restores the last pick, clamped to its 5 modes, and may switch the real mode with it), so
+-- the mod waits for it to settle, then decides what shows; after that only a change of the box
+-- value is a player's pick.
 local function boardTick(host)
-    local b = modeBox(); if not b then return end
-    pcall(function()
-        local t = b.CompressOptionTexts:ToString()
-        if not t:find("Gunfight", 1, true) then
-            b.CompressOptionTexts = FText(t .. "@@Gunfight")
-            b:UpdateOptions()
+    if GF.flags.noboard then return end
+    local w, b = modeBox()
+    if not b then GF.panel = nil; return end
+    local a = addr(w)
+    if GF.panel ~= a then GF.panel = a; GF.panelWait = 3; GF.panelIdx = nil; return end
+    if GF.panelWait > 0 then GF.panelWait = GF.panelWait - 1; return end   -- ~1 s (300 ms ticks)
+    local n = #b.StringOptions
+    if n == GUN_IDX then
+        b.StringOptions[n + 1] = FText("Gunfight")
+    elseif n < GUN_IDX then return end
+    local idx = b.OptionIndex
+    if GF.panelIdx == nil then
+        if GF.modeOn then showGunfight(w, b, host) end
+        GF.panelIdx = b.OptionIndex
+    elseif idx ~= GF.panelIdx then
+        if host then
+            if idx == GUN_IDX then GF.SetMode(true); showGunfight(w, b, true)
+            else GF.SetMode(false) end                                   -- the game already applied it
         end
-    end)
-    if GF.modePick ~= nil or GF.modeSetting then return end
-    local idx; pcall(function() idx = b.OptionIndex end)
-    if idx == nil then return end
-    if GF.modeOn and idx ~= GUN_IDX then
-        pcall(function() b.OptionIndex = GUN_IDX; b:Update(false) end)        -- show Gunfight, no event
-    elseif not GF.modeOn and idx == GUN_IDX and host then
-        pickedMode(idx)                                                      -- picked before the hook was ready
+        GF.panelIdx = b.OptionIndex
     end
     if host then
         local m; pcall(function() m = gameState().GameMode end)
-        if m and m > 4 then realBasic() end
+        if m and m > 4 then pcall(function() gameMode():SetGameModeIndex(1) end) end
     end
 end
 GF.boardTick = boardTick
