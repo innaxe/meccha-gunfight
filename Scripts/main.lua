@@ -961,19 +961,56 @@ function canShootNow(h)
     return true
 end
 
--- the game's trigger click, higher each second: the last 5 seconds of a bomb
-local tickSound, GPS
-function beep(pitch)
+-- Paint Bomb sounds, every machine (v19, user: no clock on screen, the sound is the warning): the
+-- game's short electronic beep as the bomb's clock, faster and higher as the fuse runs down; the
+-- game's explosion when it goes off. Looked up by path every time (a kept object could be freed by then);
+-- GameplayStatics' default object lives as long as the game.
+local SND = {
+    tick = "/Game/audios/cLeon/game/Science_Fiction_Sci-Fi_Electronic_Ascending_Beep_Short_57.Science_Fiction_Sci-Fi_Electronic_Ascending_Beep_Short_57",   -- user's pick of 3
+    boom = "/Game/VFX/Explotion/MiniExplosion/Explosion_Large_Bright_02_Cue.Explosion_Large_Bright_02_Cue",
+}
+local GPS
+function beep(which, vol, pitch)
     if GF.flags.nosound then return end
-    if not valid(tickSound) then
-        pcall(function() LoadAsset("/Game/audios/cLeon/game/SC_Trigger.SC_Trigger") end)
-        tickSound = StaticFindObject("/Game/audios/cLeon/game/SC_Trigger.SC_Trigger")
+    local path = SND[which] or SND.tick
+    local snd = StaticFindObject(path)
+    if not valid(snd) then
+        pcall(function() LoadAsset((path:gsub("%.[^/]*$", ""))) end)
+        snd = StaticFindObject(path)
     end
     GPS = valid(GPS) and GPS or StaticFindObject("/Script/Engine.Default__GameplayStatics")
     local pc = localPC()
-    if valid(tickSound) and valid(GPS) and valid(pc) then
-        pcall(function() GPS:PlaySound2D(pc, tickSound, 1.5, pitch or 1.0, 0.0, nil, nil, true) end)
+    if valid(snd) and valid(GPS) and valid(pc) then
+        local ok = pcall(function() GPS:PlaySound2D(pc, snd, vol or 1.0, pitch or 1.0, 0.0, nil, nil, true) end)
+        if GF.debug and (which == "boom" or not ok) then log("sound " .. which .. (ok and " played" or " failed")) end
+    elseif not (GF.soundMissing or {})[which] then
+        GF.soundMissing = GF.soundMissing or {}; GF.soundMissing[which] = true
+        log("sound " .. which .. " not found")
     end
+end
+-- the clock of the bomb, from the game tick (every 300 ms, game thread): a beep 0.9 s apart when the
+-- bomb is new, every tick at the end, higher and higher. (v19 test: a separate 40 ms LoopAsync for it
+-- crashed the game inside UE4SS on the game thread after ~12 s of fast beeps - no extra loops.)
+function GF.bombClock(me)
+    local t = msNow()
+    local left = (GF.bombEnd or t) - t
+    if left <= 0 or t < (GF.nextClick or 0) then return end
+    local f = math.min(1, left / math.max(5000, (GF.bombTotal or 140) * 100))
+    GF.nextClick = t + 250 + math.floor(650 * f ^ 1.3)
+    beep("tick", bombHolds(me) and 1.5 or 0.8, 1.0 + (1 - f) * 0.5)    -- the holder hears it loudest
+    GF.clicks = (GF.clicks or 0) + 1
+end
+-- the game's fire-and-sparks explosion (Niagara) on a body that went off, local to this machine
+function GF.boomFx(body)
+    local l = valid(body) and locOf(body); if not l then return end
+    local path = "/Game/VFX/Explotion/MiniExplosion/N_MiniExplosion.N_MiniExplosion"
+    local sys = StaticFindObject(path)
+    if not valid(sys) then pcall(function() LoadAsset("/Game/VFX/Explotion/MiniExplosion/N_MiniExplosion") end); sys = StaticFindObject(path) end
+    local nfl = StaticFindObject("/Script/Niagara.Default__NiagaraFunctionLibrary")
+    local pc = localPC()
+    if valid(sys) and valid(nfl) and valid(pc) then
+        pcall(function() nfl:SpawnSystemAtLocation(pc, sys, {X = l.X, Y = l.Y, Z = l.Z + 40}, {Pitch = 0, Yaw = 0, Roll = 0}, {X = 1, Y = 1, Z = 1}, true, true, 0, true) end)
+    elseif not GF.fxMissing then GF.fxMissing = true; log("explosion effect not found") end
 end
 
 -- ----- Paint Bomb (host) -----
@@ -997,9 +1034,8 @@ local function bombSend(what, key)
 end
 local function bombGive(h, from)
     local b = GF.bomb
-    if not b.endMs then                                   -- a new bomb: a new fuse (more players, longer)
-        local n = #bombAlive()
-        b.endMs = msNow() + math.max(18, math.min(30, 14 + 2 * n)) * 1000
+    if not b.endMs then                                   -- a new bomb: a new fuse, 13 to 15 s (user), random
+        b.endMs = msNow() + math.random(13000, 15000)
     end
     b.h, b.key = h, bodyKey(h)
     b.passer = from
@@ -1020,7 +1056,7 @@ local function bombExplode()
         local l = locOf(h)
         if l then h["SpawnShotEffect(Client)"](h, {X = l.X, Y = l.Y, Z = l.Z + 30}, false, {Pitch = 0, Yaw = 0, Roll = 0}, math.random(0, 9999)) end
     end)
-    if key == 0 then paintAll(h, channel(BOMB_COLOR)) end     -- a bot (players: every machine paints from the message)
+    if key == 0 then paintAll(h, channel(BOMB_COLOR)); pcall(GF.boomFx, h) end     -- a bot (players: every machine paints from the message)
     kill(h, valid(passer) and passer or h)
 end
 function bombTick()
@@ -1073,8 +1109,11 @@ function onBombMsg(v)
         GF.bombState, GF.bombKey = 3, 0
         GF.bombNext = t + 3000
         GF.boom = {name = key > 0 and nameOf(psByKey(key)) or "BOT", untilMs = t + 3000}
+        pcall(beep, "boom", 1.3, 1.0)
+        if GF.debug then log("bomb clock: " .. (GF.clicks or 0) .. " clicks") end
+        GF.clicks = 0
         local body = bodyOfKey(key)
-        if body then paintAll(body, channel(BOMB_COLOR)) end
+        if body then paintAll(body, channel(BOMB_COLOR)); pcall(GF.boomFx, body) end
     elseif what == 3 then
         GF.bombState, GF.bombKey = 3, 0
         GF.bombNext = t + ds * 100
@@ -1196,20 +1235,20 @@ function onTeamMsg(v)
     end
 end
 function onCountMsg(v) GF.teamCount = {v // 1000, v % 1000} end
--- every machine: my teammates wear my colour on my screen (the others' screens show them as they
--- painted themselves). Once the body shows its hiding paint (linked), or after 4 s without one.
+-- every machine: every body wears its colour, whole - red team all red, blue team all blue, me too
+-- (user: "อยู่สีแดงก็เป็นสีแดงทั้งตัว"). Painted once the gun body shows its hiding paint (linked: that
+-- texture is the one it wears), or after 4 s without one; bots at once. A new colour (painted over)
+-- repaints it; hits in between leave the shooter's splashes on it.
 function teamMarks(myPawn)
-    local mt = GF.teams[myKey()]
-    if not mt then return end
-    local myA = valid(myPawn) and addr(myPawn) or nil
     local late = GF.fightAt and msNow() - GF.fightAt > 4000
     for _, c in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
         local a = valid(c) and addr(c)
-        if a and a ~= myA and not GF.relays[a] and teamOf(c) == mt then
+        local t = a and not GF.relays[a] and teamOf(c)
+        if t == 1 or t == 2 then
             local linked = GF.linked[a] ~= nil
-            local tag = mt .. (linked and "L" or "")
+            local tag = t .. (linked and "L" or "")
             if GF.teamMarked[a] ~= tag and (linked or late or not hasPS(c)) then
-                paintAll(c, channel(TEAM_COLORS[mt]))
+                paintAll(c, channel(TEAM_COLORS[t]))
                 GF.teamMarked[a] = tag
             end
         end
@@ -1542,8 +1581,8 @@ local function updateHud(pawn, pc)
     local t = msNow()
     local armed = isHunter(pawn) and GF.phase ~= IDLE
     local holder = kind == KIND_BOMB and bombHolds(pawn)
-    -- the bar: health (Gunfight, Color War) or the bomb's fuse while I hold it
-    local barOn = holder or (armed and kind ~= KIND_BOMB)
+    -- the bar: health (Gunfight, Color War); Paint Bomb has none (no clock for the fuse: the sound tells)
+    local barOn = armed and kind ~= KIND_BOMB
     if h.barOn ~= barOn then
         h.barOn = barOn
         pcall(function() h.bar:SetVisibility(barOn and 4 or 1) end)
@@ -1555,13 +1594,7 @@ local function updateHud(pawn, pc)
         local c = holder and {R = 1.0, G = 0.45, B = 0.0, A = 1.0} or {R = 0.9, G = 0.1, B = 0.1, A = 1.0}
         pcall(function() h.bar:SetFillColorAndOpacity(c) end)
     end
-    if holder then
-        local left = math.max(0, (GF.bombEnd or t) - t)
-        local pct = math.min(1, left / math.max(1000, (GF.bombTotal or 250) * 100))
-        local q = -math.floor(pct * 100) - 1
-        if h.last.hp ~= q then h.last.hp = q; pcall(function() h.bar:SetPercent(pct) end) end
-        setText("hpText", h.hpText, "BOMB " .. clockOf(left))
-    else
+    if barOn then
         local hp = isHunter(pawn) and math.max(0, GF.cfg.maxHp - GF.cfg.damage * (GF.hits[addr(pawn)] or 0)) or 0
         if h.last.hp ~= hp then h.last.hp = hp; pcall(function() h.bar:SetPercent(hp / GF.cfg.maxHp) end) end
         setText("hpText", h.hpText, "HP " .. hp)
@@ -1579,8 +1612,8 @@ local function updateHud(pawn, pc)
         if kind == KIND_BOMB then
             local b
             if GF.boom and t < GF.boom.untilMs then b = "BOOM!  " .. GF.boom.name .. " IS OUT"
-            elseif GF.bombState == 1 and holder then b = "YOU HAVE THE BOMB  " .. clockOf((GF.bombEnd or t) - t) .. "  -  SHOOT SOMEONE!"
-            elseif GF.bombState == 1 then b = "BOMB: " .. (GF.bombKey > 0 and nameOf(psByKey(GF.bombKey)) or "BOT") .. "  " .. clockOf((GF.bombEnd or t) - t) .. "  -  RUN!"
+            elseif GF.bombState == 1 and holder then b = "YOU HAVE THE BOMB  -  SHOOT SOMEONE!"
+            elseif GF.bombState == 1 then b = "BOMB: " .. (GF.bombKey > 0 and nameOf(psByKey(GF.bombKey)) or "BOT") .. "  -  RUN!"
             elseif (GF.bombNext or t) - t > 0 then b = "NEXT BOMB IN " .. clockOf(GF.bombNext - t)
             else b = "NEXT BOMB SOON" end
             if out then b = b:gsub("  %-  RUN!$", ""); phaseText = "YOU ARE OUT  -  " .. b else phaseText = b end
@@ -2550,10 +2583,7 @@ function GF.Tick()
     end
     -- every machine: my teammates in my colour; the last 5 seconds of a bomb tick
     if GF.kind == KIND_TEAM and GF.phase == FIGHT then pcall(teamMarks, pawn) end
-    if GF.kind == KIND_BOMB and GF.phase == FIGHT and GF.bombState == 1 then
-        local sec = math.ceil(((GF.bombEnd or 0) - msNow()) / 1000)
-        if sec >= 1 and sec <= 5 and GF.beepAt ~= sec then GF.beepAt = sec; beep(1 + (5 - sec) * 0.12) end
-    else GF.beepAt = nil end
+    if GF.kind == KIND_BOMB and GF.phase == FIGHT and GF.bombState == 1 then pcall(GF.bombClock, pawn) else GF.nextClick = nil end
     -- every machine: out and watching → follow somebody still in the fight, not the own dead body
     if isSpectator(pawn) and GF.phase == FIGHT and msNow() >= (GF.specCheck or 0) then
         GF.specCheck = msNow() + 700
@@ -2702,4 +2732,4 @@ function GF.checkUpdate()
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v18 (two guns in first person fixed: my third-person gun stays hidden there; v17: crash fix: no kept component objects; the game's font on the mod texts; bots without name tags; board dots; mode name bottom right; spectate bar off after a match, BOT when watching a bot; Color War board lists bots; v16: review fixes; v15: mode on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
+log("loaded v19 (Paint Bomb: no fuse clock, a beep that speeds up, explosion sound and effect, fuse 13-15 s; Color War: everybody painted whole in their colour; v18: two guns in first person fixed: my third-person gun stays hidden there; v17: crash fix: no kept component objects; the game's font on the mod texts; bots without name tags; board dots; mode name bottom right; spectate bar off after a match, BOT when watching a bot; Color War board lists bots; v16: review fixes; v15: mode on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
