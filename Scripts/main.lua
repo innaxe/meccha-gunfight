@@ -1534,7 +1534,7 @@ local function updateHud(pawn, pc)
     elseif GF.updateMsg then
         phaseText = GF.updateMsg
     elseif GF.modeOn then
-        phaseText = "GAME MODE: " .. (KIND_NAMES[kind] or "GUNFIGHT") .. (host and "   (F4 = NEXT MODE)" or "")
+        phaseText = "GAME MODE: " .. (KIND_NAMES[kind] or "GUNFIGHT")
     elseif host and modeMsg then
         phaseText = "GAME MODE: NORMAL"
     end
@@ -2155,10 +2155,16 @@ end
 -- The game only knows modes 0-4, so underneath it stays Basic (1); the board shows Gunfight while
 -- the mod is on. Picking any other mode turns the mod off (normal game).
 local GUN_IDX = 5
--- ONE entry only, named after the mod's mode (GF.kind) when the board opens: appending 3 entries
--- (Gunfight, Paint Bomb, Color War) crashed the game ~1 s after the board opened (v14 test, no dump).
--- The host switches the mod's mode with F4 in the lobby.
+-- ONE entry only: appending 3 entries (Gunfight, Paint Bomb, Color War) crashed the game ~1 s after
+-- the board opened (v14 test, no dump). The entry is named after the mod's mode; the arrows step
+-- through the three in place (right past the entry = the next mode, left = the one before), then on
+-- to the game's own modes.
 local MODE_NAMES = {"Gunfight", "Paint Bomb", "Color War"}
+local function nameEntry(b, kind)
+    if GF.entryKind == kind and GF.entryPanel == GF.panel then return end
+    b.StringOptions[GUN_IDX + 1] = FText(MODE_NAMES[kind + 1] or "Gunfight")
+    GF.entryKind, GF.entryPanel = kind, GF.panel
+end
 local MODE_FN = "BndEvt__WBP_cLeonGameSettings_WBP_NavOptionBox_GameMode_K2Node_ComponentBoundEvent_5_OnValueChangedEvent__DelegateSignature"
 -- the open settings panel and its Game Mode box. Every opening builds a new panel; old ones stay
 -- around hidden, so only the one in the viewport counts.
@@ -2193,15 +2199,32 @@ local function boardTick(host)
     if GF.panelWait > 0 then GF.panelWait = GF.panelWait - 1; return end   -- ~1 s (300 ms ticks)
     local n = #b.StringOptions
     if n == GUN_IDX then
-        b.StringOptions[n + 1] = FText(MODE_NAMES[(GF.kind or 0) + 1] or "Gunfight")
+        local k = GF.modeOn and (GF.kind or 0) or 0
+        b.StringOptions[n + 1] = FText(MODE_NAMES[k + 1] or "Gunfight")
+        GF.entryKind, GF.entryPanel = k, GF.panel
+        -- the arrows go round (right past the last entry = the first): stepping through the mod's modes needs it
+        pcall(function() if not b.bLoopOptions then b.bLoopOptions = true end end)
     elseif n < GUN_IDX then return end
     local idx = b.OptionIndex
     if GF.panelIdx == nil then
         if GF.modeOn then showMode(w, b, host) end
         GF.panelIdx = b.OptionIndex
     elseif idx ~= GF.panelIdx then
+        local prev = GF.panelIdx
         if host then
-            if idx == GUN_IDX then GF.SetMode(true, GF.kind); showMode(w, b, true)
+            local last = #MODE_NAMES - 1
+            local k
+            if idx == GUN_IDX then                        -- onto the entry: from the left = the first mode, round from Basic = the last
+                if prev == 0 then k = last elseif prev == GUN_IDX - 1 then k = 0 else k = GF.kind or 0 end
+            elseif prev == GUN_IDX and idx == 0 and GF.modeOn and (GF.kind or 0) < last then
+                k = (GF.kind or 0) + 1                    -- right on a mod mode: the next one
+            elseif prev == GUN_IDX and idx == GUN_IDX - 1 and GF.modeOn and (GF.kind or 0) > 0 then
+                k = (GF.kind or 0) - 1                    -- left on a mod mode: the one before
+            end
+            if k then
+                GF.SetMode(true, k)
+                nameEntry(b, k)
+                showMode(w, b, true)
             else GF.SetMode(false) end                                   -- the game already applied it
         end
         GF.panelIdx = b.OptionIndex
@@ -2492,11 +2515,7 @@ if not GF.keysV3 and not GF.flags.nokeys then
     bind(Key.F7, function() GF.Toggle() end)
     bind(Key.F8, function() if GF.modeOn and amHost() then GF.ArmAll() end end)
     bind(Key.F9, function() GF.AddBots(2) end)
-    -- F4 (host, mod on, no round running): next mod mode, Gunfight -> Paint Bomb -> Color War
-    bind(Key.F4, function()
-        if not GF.modeOn or not amHost() or GF.phase ~= IDLE then return end
-        GF.SetMode(true, ((GF.kind or 0) + 1) % 3)
-    end)
+
     -- test only (word "test" in gf_flags.txt): F6 = the host dies, to check the respawn
     if GF.flags.test then
         -- F6 = the host takes a hit (two kill), through the real hit path; F5 = the host hits the nearest bot
@@ -2573,4 +2592,4 @@ function GF.checkUpdate()
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v14 (two new modes on the board: Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
+log("loaded v15 (mod modes on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
