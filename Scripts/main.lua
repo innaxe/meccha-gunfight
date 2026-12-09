@@ -34,6 +34,7 @@ GF.cfg.damage = DEFAULTS.damage
 GF.cfg.enabled = false
 GF.hp = GF.hp or {}
 GF.dead = GF.dead or {}
+GF.armFail = GF.armFail or {}      -- [controller address] = no new gun body before this time (possess failed)
 GF.corpses = GF.corpses or {}      -- bodies shot dead this round (host), cleared when it is over
 GF.hits = GF.hits or {}
 GF.hooks = GF.hooks or {}
@@ -47,6 +48,8 @@ if GF.modeOn == nil then GF.modeOn = false end
 
 local IDLE, HIDE, FIGHT, ENDP, MODEOFF = 0, 1, 2, 3, 4
 local MAGIC = 917000000
+local HITBASE = 930000000     -- + n hits * 1e6 + shooter key * 1000 + victim key (the game's seeds are 0-9999)
+local WINBASE = 940000000     -- + kind * 1e6 + kills * 1000 + winner key
 
 local function log(s)
     print("[Gunfight] " .. s .. "\n")
@@ -74,6 +77,7 @@ pcall(function()
     local f = io.open(GF.dir .. "gf_flags.txt", "r")
     if f then for w in f:read("a"):gmatch("%a+") do GF.flags[w] = true end; f:close() end
 end)
+GF.debug = GF.flags.debug or false
 -- the host's board choice is remembered in mode.txt; a fresh install starts OFF (normal game)
 local function savedModeOn()
     local on = false
@@ -117,8 +121,36 @@ local function gameMode() local gm = FindFirstOf("BP_GameMode_cLeon_C"); return 
 local function gameState() local gs = FindFirstOf("BP_GameState_cLeon_C"); return valid(gs) and gs or nil end
 local function nameOf(ps)
     local n = "?"
+    if not valid(ps) then return n end
     pcall(function() n = ps:GetPlayerName():ToString() end)
     return n
+end
+-- a short number for a player, the same on every machine (0 = nobody: a bot)
+local function keyOf(ps)
+    local k = 0
+    if valid(ps) then pcall(function() k = (ps:GetPlayerId() % 999) + 1 end) end
+    return k
+end
+local function psByKey(key)
+    if not key or key <= 0 then return nil end
+    local found
+    pcall(function()
+        gameState().PlayerArray:ForEach(function(_, e)
+            local ok, ps = pcall(function() return e:get() end)
+            if not found and ok and valid(ps) and keyOf(ps) == key then found = ps end
+        end)
+    end)
+    return found
+end
+local function keyOfName(name)
+    local key = 0
+    pcall(function()
+        gameState().PlayerArray:ForEach(function(_, e)
+            local ok, ps = pcall(function() return e:get() end)
+            if key == 0 and ok and valid(ps) and nameOf(ps) == name then key = keyOf(ps) end
+        end)
+    end)
+    return key
 end
 
 local function rng(seed)
@@ -150,8 +182,13 @@ local PALETTE = {
 local function channel(c) return {AlbedoColor = {R = c.R, G = c.G, B = c.B, A = 1.0}, Metallic = 0.0, Roughness = 0.5, Height = 0.0, EmissiveColor = 0.0, ApplyMode = 0} end
 local function colorOf(shooter)
     local id = 0
-    pcall(function() id = shooter.PlayerState:GetPlayerId() end)
-    if id == 0 then id = addr(shooter) // 64 end
+    pcall(function() local ps = shooter.PlayerState; if valid(ps) then id = ps:GetPlayerId() end end)
+    if id == 0 and valid(shooter) then id = addr(shooter) // 64 end
+    return channel(PALETTE[(id % #PALETTE) + 1])
+end
+local function colorOfPS(ps)
+    local id = 0
+    if valid(ps) then pcall(function() id = ps:GetPlayerId() end) end
     return channel(PALETTE[(id % #PALETTE) + 1])
 end
 
@@ -180,8 +217,8 @@ local function paintAll(victim, cd)
     end)
 end
 
-local function paintStage(victim, shooter, stage, seed)
-    local cd = colorOf(shooter)
+local function paintStage(victim, shooter, stage, seed, cd)
+    cd = cd or colorOf(shooter)
     if stage >= 3 then return paintAll(victim, cd) end
     local comp = paintComp(victim); if not comp then return end
     pcall(function()
@@ -211,23 +248,65 @@ local function allChars()
     return out
 end
 
-local function findVictim(shooter, ep)
-    local m = muzzleOf(shooter)
-    local d = sub(ep, m)
-    local e = {X = ep.X + d.X * 0.1, Y = ep.Y + d.Y * 0.1, Z = ep.Z + d.Z * 0.1}
+-- Only gun bodies still in the fight: never the hidden old body behind one (it stays where the
+-- fight began and could take the hit), the anchor or the dead. shift(c) moves the ray for body c.
+GF.track = GF.track or {}          -- host: [gun body address] = {l, t, v} (velocity from the last ticks)
+local function traceBodies(shooter, m, e, shift)
     local best, bestD, bestP
-    for _, c in ipairs(allChars()) do
-        if addr(c) ~= addr(shooter) and not GF.dead[addr(c)] then
-            local hl, hn, bn, oh = {}, {}, {}, {}
-            local ok, hit = pcall(function() return c.Mesh:K2_LineTraceComponent(m, e, true, false, false, hl, hn, bn, oh) end)
-            if ok and hit and hl.X then
-                local v = sub(hl, m)
-                local dist = v.X * v.X + v.Y * v.Y + v.Z * v.Z
-                if not bestD or dist < bestD then best, bestD, bestP = c, dist, {X = hl.X, Y = hl.Y, Z = hl.Z} end
+    local me = valid(shooter) and addr(shooter)
+    for _, c in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
+        local a = valid(c) and addr(c)
+        local hidden = false
+        if a then pcall(function() hidden = c.bHidden == true end) end
+        -- (hidden: a destroyed anchor stays listed until the engine clears it, and is no longer a relay)
+        if a and a ~= me and not hidden and not GF.dead[a] and not GF.relays[a] then
+            local o = shift and shift(c) or nil
+            if not shift or o then
+                local m2, e2 = m, e
+                if o then m2 = {X = m.X + o.X, Y = m.Y + o.Y, Z = m.Z + o.Z}; e2 = {X = e.X + o.X, Y = e.Y + o.Y, Z = e.Z + o.Z} end
+                local mesh; pcall(function() mesh = c.Mesh end)
+                if valid(mesh) then
+                    local hl, hn, bn, oh = {}, {}, {}, {}
+                    local ok, hit = pcall(function() return mesh:K2_LineTraceComponent(m2, e2, true, false, false, hl, hn, bn, oh) end)
+                    if ok and hit and hl.X then
+                        local v = sub(hl, m2)
+                        local dist = v.X * v.X + v.Y * v.Y + v.Z * v.Z
+                        if not bestD or dist < bestD then best, bestD, bestP = c, dist, {X = hl.X, Y = hl.Y, Z = hl.Z} end
+                    end
+                end
             end
         end
     end
     return best, bestP
+end
+-- how far behind the shooter saw the others: its ping plus the smoothing of other players' moves
+local function lagOf(shooter)
+    local ms = 0
+    pcall(function() local ps = shooter.PlayerState; if valid(ps) then ms = ps:GetPingInMilliseconds() end end)
+    return math.min(0.35, (tonumber(ms) or 0) / 1000 + 0.1)
+end
+local function findVictim(shooter, ep, lagged)
+    local m = muzzleOf(shooter)
+    local d = sub(ep, m)
+    local e = {X = ep.X + d.X * 0.1, Y = ep.Y + d.Y * 0.1, Z = ep.Z + d.Z * 0.1}
+    local best, bp = traceBodies(shooter, m, e, nil)
+    if best or not lagged then return best, bp end
+    -- host only: a running target the shooter clearly hit is a little further on here. Try the ray
+    -- where the body was (shift the ray by velocity x lag), full and half: a pose still dodges.
+    local dt = lagOf(shooter)
+    for _, f in ipairs({1, 0.5}) do
+        best, bp = traceBodies(shooter, m, e, function(c)
+            local tr = GF.track[addr(c)]
+            local v = tr and tr.v
+            if not v then return nil end
+            return {X = v.X * dt * f, Y = v.Y * dt * f, Z = v.Z * dt * f}
+        end)
+        if best then
+            if GF.debug then log("hit on the lag check x" .. f) end
+            return best, bp
+        end
+    end
+    return nil
 end
 
 -- old bodies kept hidden behind a gun body (no player) and temporary message carriers are not players
@@ -243,7 +322,8 @@ local function liveGunBody(c)
     local live, hidden = true, false
     pcall(function() live = c.IsLiveSelf ~= false end)
     pcall(function() hidden = c.bHidden == true end)
-    return live and not hidden and not GF.dead[addr(c)] and not (GF.relays or {})[addr(c)]
+    -- a friend's machine does not know the host's anchor (a hidden gun body without a player): players only
+    return live and not hidden and not GF.dead[addr(c)] and not (GF.relays or {})[addr(c)] and (GF.amServer or hasPS(c))
 end
 local function isHusk(c) return not isHunter(c) and not hasPS(c) end
 -- every body that belongs to a player or a bot
@@ -264,7 +344,9 @@ local LOBBY_SHAPE = {1.10, 75.0, 25.0}
 local function sizeKey(ps)
     local key
     pcall(function()
-        local n = ps.CurrentBodyClass:GetFName():ToString()
+        local cls = ps.CurrentBodyClass
+        if not valid(cls) then return end
+        local n = cls:GetFName():ToString()
         for k in pairs(SHAPES) do if n:find(k, 1, true) then key = k end end
     end)
     return key
@@ -340,6 +422,16 @@ local function d2(a, b) local x, y = a.X - b.X, a.Y - b.Y; return x * x + y * y 
 local function locOf(o) local ok, l = pcall(function() return o:K2_GetActorLocation() end); if ok and l then return {X = l.X, Y = l.Y, Z = l.Z} end end
 local function nearOrigin(l) return math.abs(l.X) < 300 and math.abs(l.Y) < 300 end
 
+local function pointsCache()
+    local c = GF.ptCache
+    if c and c.w == GF.worldAddr and msNow() < c.exp then return c end
+    c = {w = GF.worldAddr, exp = msNow() + 2000, starts = {}, tps = {}}
+    for _, s in ipairs(FindAllOf("PlayerStart") or {}) do local l = locOf(s); if l then c.starts[#c.starts + 1] = l end end
+    for _, t in ipairs(FindAllOf("BP_TeleportPoints_C") or {}) do local l = locOf(t); if l then c.tps[#c.tps + 1] = {l = l, a = t} end end
+    GF.ptCache = c
+    return c
+end
+
 local function hostCenter()
     local pc = localPC(); local me = pc and pc.Pawn
     return valid(me) and locOf(me) or nil
@@ -347,9 +439,10 @@ end
 
 function GF.InLobby(c)
     c = c or hostCenter(); if not c then return true end
+    local pts = pointsCache()
     local ps, tp = 1e18, 1e18
-    for _, s in ipairs(FindAllOf("PlayerStart") or {}) do local l = locOf(s); if l then ps = math.min(ps, d2(l, c)) end end
-    for _, t in ipairs(FindAllOf("BP_TeleportPoints_C") or {}) do local l = locOf(t); if l then tp = math.min(tp, d2(l, c)) end end
+    for _, l in ipairs(pts.starts) do ps = math.min(ps, d2(l, c)) end
+    for _, t in ipairs(pts.tps) do tp = math.min(tp, d2(t.l, c)) end
     return ps <= tp
 end
 
@@ -365,17 +458,17 @@ end
 local function candidates()
     local out = {}
     local c = GF.matchRound and mapCenter() or hostCenter()
+    local pts = pointsCache()
     if not c or GF.InLobby(c) then
-        for _, s in ipairs(FindAllOf("PlayerStart") or {}) do local l = locOf(s); if l then out[#out + 1] = l end end
+        for _, l in ipairs(pts.starts) do out[#out + 1] = {X = l.X, Y = l.Y, Z = l.Z} end
         return out
     end
     local nearest, nd = nil, 1e18
-    local tps = FindAllOf("BP_TeleportPoints_C") or {}
-    for _, t in ipairs(tps) do local l = locOf(t); if l and d2(l, c) < nd then nearest, nd = l, d2(l, c) end end
+    for _, tp in ipairs(pts.tps) do if d2(tp.l, c) < nd then nearest, nd = tp.l, d2(tp.l, c) end end
     local minZ
-    for _, t in ipairs(tps) do
-        local l = locOf(t)
-        if l and nearest and d2(l, nearest) < 2500 * 2500 then
+    for _, tp in ipairs(pts.tps) do
+        local l, t = tp.l, tp.a
+        if nearest and d2(l, nearest) < 2500 * 2500 and valid(t) then
             pcall(function()
                 local n = #t.SpawnTransforms
                 for i = 1, n, 9 do
@@ -436,6 +529,7 @@ local function spawnHunterAt(world, start, fallbackLoc, fallbackRot, shape)
     local h = world:SpawnActor(hunterClass(), {X = loc.X, Y = loc.Y, Z = z}, {Pitch = 0, Yaw = rot.Yaw, Roll = 0})
     if valid(h) then
         GF.hp[addr(h)] = GF.cfg.maxHp
+        GF.dead[addr(h)] = nil
         if shape then GF.shapes[addr(h)] = shape end
         applySize(h)
     end
@@ -538,22 +632,27 @@ local function setPhaseLocal(p, secs)
     GF.viewUntil = msNow() + 1500; GF.posing = nil
     if p ~= FIGHT then GF.dance = nil end
     if p == ENDP then
-        -- the last one standing wins; time up with several left: most kills
-        local last, n = nil, 0
+        -- the last one standing wins; time up with several left: most kills. Every machine works it out
+        -- (a fallback); the host's answer follows right behind and is what shows (GF.winSeed).
+        local lastPS, n = nil, 0
         for _, c in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
             if liveGunBody(c) then
                 n = n + 1
-                local nm; pcall(function() local ps = c.PlayerState; if valid(ps) then nm = nameOf(ps) end end)
-                last = nm or "BOT"
+                local ps; pcall(function() ps = c.PlayerState end)
+                lastPS = valid(ps) and ps or nil
             end
         end
+        local kind, kills, key = 0, 0, 0
         if n == 1 then
-            GF.winner = last .. "  LAST ALIVE"
+            GF.winner = (lastPS and nameOf(lastPS) or "BOT") .. "  LAST ALIVE"
+            kind, key = 1, keyOf(lastPS)
         else
             local best, bestN = nil, -1
             for nm, k in pairs(GF.kills) do if k > bestN then best, bestN = nm, k end end
             GF.winner = best and (best .. "  " .. bestN .. " KILLS") or "NO KILLS"
+            if best then kind, kills, key = 2, math.min(bestN, 999), keyOfName(best) end
         end
+        GF.winSeed = WINBASE + kind * 1000000 + kills * 1000 + key
         log("round over, winner " .. GF.winner)
     end
     if GF.debug then log("phase " .. p .. " for " .. tostring(secs)) end
@@ -565,10 +664,16 @@ end
 GF.loud = GF.loud or {}        -- [address] = time it was made always-relevant
 local function sendPhase(carrier, p, secs)
     local m = muzzleOf(carrier)
+    GF.winSeed = nil
     local ok, e = pcall(function()
         carrier["SpawnShotEffect(Client)"](carrier, m, false, {Pitch = 0, Yaw = 0, Roll = 0}, MAGIC + p * 100000 + secs)
     end)
     if not ok then log("broadcast failed " .. tostring(e)); setPhaseLocal(p, secs) end
+    -- the round is over: the host's winner to everybody (a friend may have missed the last kill)
+    if ok and p == ENDP and GF.winSeed then
+        local w = GF.winSeed
+        pcall(function() carrier["SpawnShotEffect(Client)"](carrier, m, false, {Pitch = 0, Yaw = 0, Roll = 0}, w) end)
+    end
 end
 local function makeLoud(h)
     pcall(function() h.bAlwaysRelevant = true end)
@@ -582,29 +687,54 @@ end
 -- The anchor: a hidden gun body far under the host, frozen, always relevant, for the whole round.
 -- It carries the phase messages, and it keeps the game's own end check quiet (the game ends a match
 -- when no gun body exists or every gun body has 0 bullets: a skip vote or a leaver would end it).
-local function ensureAnchor()
-    if valid(GF.anchor) then return GF.anchor end
-    local pc = localPC(); local me = pc and pc.Pawn
-    if not valid(me) then return nil end
-    local l = locOf(me); if not l then return nil end
+local function spawnAnchor()
+    local pc = localPC(); if not valid(pc) then return nil end
+    local me = pc.Pawn
+    local l = valid(me) and locOf(me) or nil
+    local home
+    if l then home = {X = l.X, Y = l.Y, Z = l.Z - 6000} elseif GF.anchorHome then home = GF.anchorHome else return nil end
     local a
-    pcall(function() a = me:GetWorld():SpawnActor(hunterClass(), {X = l.X, Y = l.Y, Z = l.Z - 6000}, {Pitch = 0, Yaw = 0, Roll = 0}) end)
+    pcall(function() a = pc:GetWorld():SpawnActor(hunterClass(), {X = home.X, Y = home.Y, Z = home.Z}, {Pitch = 0, Yaw = 0, Roll = 0}) end)
     if not valid(a) then log("anchor spawn failed") return nil end
-    GF.anchor = a
-    GF.anchorHome = {X = l.X, Y = l.Y, Z = l.Z - 6000}
     GF.relays[addr(a)] = true
     pcall(function() a:SetActorHiddenInGame(true); a:SetActorEnableCollision(false); a.CustomTimeDilation = 0 end)
     pcall(function() a.CurrentBullet = 99 end)
     makeLoud(a)
+    return a, home
+end
+local function ensureAnchor()
+    if valid(GF.anchor) then return GF.anchor end
+    local a, home = spawnAnchor()
+    if a then GF.anchor = a; GF.anchorHome = home end
     return a
 end
 GF.ensureAnchor = ensureAnchor
-function GF.DropAnchor()
-    if valid(GF.anchor) then
-        GF.relays[addr(GF.anchor)] = nil
-        pcall(function() GF.anchor:K2_DestroyActor() end)
+-- it keeps falling (a Mover body ignores both the frozen time and a move): a new one takes over once
+-- the old one is far down, after the new one is known to every machine (no message lost meanwhile)
+local function renewAnchor()
+    if not (valid(GF.anchor) and GF.anchorHome) then return end
+    local z = locOf(GF.anchor)
+    if z and z.Z < GF.anchorHome.Z - 30000 and not valid(GF.nextAnchor) then
+        local a, home = spawnAnchor()
+        if a then GF.nextAnchor = a; GF.nextHome = home end
     end
-    GF.anchor = nil
+    if valid(GF.nextAnchor) and isLoud(GF.nextAnchor) and not GF.sending then
+        local old = GF.anchor
+        GF.anchor, GF.anchorHome = GF.nextAnchor, GF.nextHome
+        GF.nextAnchor = nil
+        GF.relays[addr(old)] = nil
+        pcall(function() old:K2_DestroyActor() end)
+        log("anchor renewed")
+    end
+end
+function GF.DropAnchor()
+    for _, a in ipairs({GF.anchor or false, GF.nextAnchor or false}) do
+        if a and valid(a) then
+            GF.relays[addr(a)] = nil
+            pcall(function() a:K2_DestroyActor() end)
+        end
+    end
+    GF.anchor = nil; GF.nextAnchor = nil
 end
 local function broadcastPhase(p, secs)
     local carrier = ensureAnchor()
@@ -618,8 +748,10 @@ local function broadcastPhase(p, secs)
     local token = {}
     GF.sending = {p = p, token = token}
     local c = carrier
+    local r, w = GF.round, GF.worldAddr
     later(1500, function()
         if GF.sending and GF.sending.token == token then GF.sending = nil end
+        if GF.round ~= r or GF.worldAddr ~= w then return end      -- another round or room by now
         if valid(c) then sendPhase(c, p, secs) else setPhaseLocal(p, secs) end
     end)
 end
@@ -660,9 +792,10 @@ local function kill(victim, shooter)
         for i, x in ipairs(GF.bots) do if x == bt then table.remove(GF.bots, i) break end end
         return
     end
-    local who = valid(vps0) and nameOf(vps0) or "?"
+    local who = nameOf(vps0)
+    local round = GF.round
     later(GF.cfg.outSec * 1000, function()
-        if not valid(victim) or GF.phase == IDLE then return end      -- over already: the round end gives a body
+        if GF.round ~= round or not valid(victim) or GF.phase == IDLE then return end   -- over already: the round end gives a body
         if not valid(ctrl) and valid(vps0) then pcall(function() ctrl = vps0:GetOwner() end) end
         pcall(function() if not valid(victim.LastMyPlayerState) and valid(vps0) then victim.LastMyPlayerState = vps0 end end)
         pcall(function() victim:GoToSpectate(false) end)
@@ -677,6 +810,14 @@ local function applyHit(shooter, victim)
     local hp = (GF.hp[a] or GF.cfg.maxHp) - GF.cfg.damage
     GF.hp[a] = hp
     if GF.debug then log(string.format("HIT %s -> %s hp=%d", shooter:GetFName():ToString(), victim:GetFName():ToString(), hp)) end
+    -- every machine (this one too) counts and paints from this message, so all screens agree
+    local vps, sps; pcall(function() vps = victim.PlayerState end); pcall(function() sps = shooter.PlayerState end)
+    local vk, an = keyOf(vps), GF.anchor
+    if vk > 0 and valid(an) then
+        local n = math.max(1, math.min(9, math.floor((GF.cfg.maxHp - hp) / GF.cfg.damage + 0.5)))
+        local sd = HITBASE + n * 1000000 + keyOf(sps) * 1000 + vk
+        pcall(function() an["SpawnShotEffect(Client)"](an, muzzleOf(an), false, {Pitch = 0, Yaw = 0, Roll = 0}, sd) end)
+    end
     if hp <= 0 then kill(victim, shooter) end
 end
 
@@ -720,10 +861,39 @@ GF.retryHooks = retryHooks
 hook(HUNTER .. ":SpawnShotEffect(Server)", function(ctx, endpoint, isHit)
     if not GF.cfg.enabled or GF.phase ~= FIGHT then return end
     local shooter = ctx:get()
-    if not isServer(shooter) or not isHit:get() then return end
-    local victim = findVictim(shooter, endpoint:get())
+    if not valid(shooter) or not isServer(shooter) or not isHit:get() then return end
+    local victim = findVictim(shooter, endpoint:get(), true)
     if victim then applyHit(shooter, victim) end
 end)
+
+-- a hit the host counted: n hits on the player with key vk, shot by key sk
+local function onHitMsg(v)
+    if GF.phase ~= FIGHT and GF.phase ~= ENDP then return end
+    local n, sk, vk = v // 1000000, (v // 1000) % 1000, v % 1000
+    local victim
+    for _, c in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
+        if not victim and valid(c) then
+            local ps; pcall(function() ps = c.PlayerState end)
+            if not valid(ps) then pcall(function() ps = c.LastMyPlayerState end) end
+            if valid(ps) and keyOf(ps) == vk then victim = c end
+        end
+    end
+    if not victim then return end
+    local a = addr(victim)
+    local prev = GF.hits[a] or 0
+    if n <= prev then return end
+    GF.hits[a] = n
+    local killAt = math.ceil(GF.cfg.maxHp / GF.cfg.damage)          -- the killing hit paints the whole body
+    local cd = colorOfPS(psByKey(sk))
+    for st = prev + 1, math.min(n, killAt) do paintStage(victim, nil, st >= killAt and 3 or st, v + st, cd) end
+end
+local function onWinMsg(v)
+    local kind, kills, key = v // 1000000, (v // 1000) % 1000, v % 1000
+    local name = key > 0 and nameOf(psByKey(key)) or "BOT"
+    if kind == 1 then GF.winner = name .. "  LAST ALIVE"
+    elseif kind == 2 then GF.winner = name .. "  " .. kills .. " KILLS"
+    else GF.winner = "NO KILLS" end
+end
 
 hook(HUNTER .. ":SpawnShotEffect(Client)", function(ctx, endpoint, isHit, hitRot, seed)
     local sd = 1; pcall(function() sd = seed:get() end)
@@ -732,17 +902,21 @@ hook(HUNTER .. ":SpawnShotEffect(Client)", function(ctx, endpoint, isHit, hitRot
         setPhaseLocal(p, (sd - MAGIC) % 100000)
         return
     end
+    if sd >= HITBASE and sd < HITBASE + 10000000 then onHitMsg(sd - HITBASE); return end
+    if sd >= WINBASE and sd < WINBASE + 10000000 then onWinMsg(sd - WINBASE); return end
     local shooter = ctx:get()
+    if not valid(shooter) then return end
     -- any shot by me cancels my dance
-    pcall(function() local pc = localPC(); if pc and addr(pc.Pawn) == addr(shooter) then GF.StopDance() end end)
+    pcall(function() local pc = localPC(); local p = pc and pc.Pawn; if valid(p) and addr(p) == addr(shooter) then GF.StopDance() end end)
     if GF.phase ~= FIGHT or not isHit:get() then return end
     local victim, hp = findVictim(shooter, endpoint:get())
-    if not (victim and hp and isHunter(victim)) then return end
-    local a = addr(victim)
+    if not (victim and hp) then return end
+    spawnBlood(shooter, hp)                       -- blood where this machine saw the hit, at once
+    if hasPS(victim) then return end              -- players: counted and painted from the host's message
+    local a = addr(victim)                        -- bots (no player to name in a message): counted here
     local n = (GF.hits[a] or 0) + 1
     GF.hits[a] = n
-    spawnBlood(shooter, hp)
-    local killAt = math.ceil(GF.cfg.maxHp / GF.cfg.damage)          -- the killing hit paints the whole body
+    local killAt = math.ceil(GF.cfg.maxHp / GF.cfg.damage)
     if n <= killAt then paintStage(victim, shooter, n >= killAt and 3 or n, sd) end
 end)
 
@@ -768,7 +942,7 @@ local function updateVisibility(myPawn)
     GF.visDirty = GF.phase ~= IDLE
     local me = valid(myPawn) and addr(myPawn) or nil
     for _, h in ipairs(GF.players()) do
-        if valid(h) then
+        if valid(h) and (GF.amServer or hasPS(h)) then
             local mine = addr(h) == me
             local hide = GF.phase == HIDE and not mine
             local ok, cur = pcall(function() return h.bHidden end)
@@ -1058,15 +1232,19 @@ function GF.WheelGoto(p) local wh = GF.wheel; if wh and WHEEL_PAGES[p] then GF.W
 function GF.CloseWheel(play)
     local wh = GF.wheel; if not wh then return end
     GF.wheel = nil
-    local idx; pcall(function() idx = wh.w.WBP_RadialMenue.CurrentSelectIndex end)
-    pcall(function() wh.w:RemoveFromParent() end)
-    pcall(function() wh.pc:SetIgnoreLookInput(false) end)
+    local idx
+    if valid(wh.w) then
+        pcall(function() local rm = wh.w.WBP_RadialMenue; if valid(rm) then idx = rm.CurrentSelectIndex end end)
+        pcall(function() wh.w:RemoveFromParent() end)
+    end
+    if valid(wh.pc) then pcall(function() wh.pc:SetIgnoreLookInput(false) end) end
     local n = play and idx and idx >= 0 and WHEEL_PAGES[wh.page][idx + 1] or nil
 end
 
 function GF.WheelPoll()
     local wh = GF.wheel; if not wh then return end
     local pc = wh.pc
+    if not valid(pc) then GF.wheel = nil; return end              -- left the room with it open
     local ok, down = pcall(function() return pc:IsInputKeyDown(KEY_R) end)
     local pawn = valid(pc) and pc.Pawn
     if not ok or not down or GF.phase == IDLE or not isHunter(pawn) or addr(pawn) ~= wh.pawn then
@@ -1135,7 +1313,7 @@ function GF.AddBots(n)
 end
 
 function GF.ClearBots()
-    for _, bt in ipairs(GF.bots) do pcall(function() bt.pawn:K2_DestroyActor() end) end
+    for _, bt in ipairs(GF.bots) do if valid(bt.pawn) then pcall(function() bt.pawn:K2_DestroyActor() end) end end
     GF.bots = {}; GF.botSet = {}
 end
 
@@ -1148,7 +1326,10 @@ local function tickBots()
             if bt.t <= 0 then
                 bt.t = math.random(10, 25)
                 local m = randomPose()
-                if valid(m) then pcall(function() b.Mesh:GetAnimInstance():Montage_Play(m, 1.0, 0, 0.0, true) end) end
+                if valid(m) then pcall(function()
+                    local mesh = b.Mesh; local ai = valid(mesh) and mesh:GetAnimInstance()
+                    if valid(ai) then ai:Montage_Play(m, 1.0, 0, 0.0, true) end
+                end) end
             end
         end
     end
@@ -1253,6 +1434,15 @@ local function armOne(pc, pawn)
     if not valid(h) then pcall(function() pawn:SetActorEnableCollision(true) end); log("arm failed"); return end
     makeLoud(h)
     pcall(function() pc:Possess(h) end)
+    local got = false
+    pcall(function() local p2 = pc.Pawn; got = valid(p2) and addr(p2) == addr(h) end)
+    if not got then
+        log("arm: possess failed for " .. pc:GetFName():ToString())
+        pcall(function() h:K2_DestroyActor() end)
+        pcall(function() pawn:SetActorEnableCollision(true) end)
+        GF.armFail[addr(pc)] = msNow() + 5000
+        return nil
+    end
     pcall(function() h:FlushNetDormancy() end)
     if s then watchBody(h, locOf(h), "gun body") end
     -- still holding a pose from the hide phase: keep holding it in the gun body until they shoot
@@ -1284,10 +1474,13 @@ function GF.ClearHusks()
 end
 
 -- times come from the game's own board: Hunter Wait Time = hide, Search Time = fight
-local function boardTimes()
+local function boardTimes(match)
     local gm = gameMode()
     pcall(function()
-        local hide = gm.HunterWaitTime; if not hide or hide <= 0 then hide = gm.HunterWaitTimeDefault end   -- live remaining count
+        -- match: what is left of the game's running hide count; lobby: the board's setting (the count a
+        -- finished match left behind is not it)
+        local hide = match and gm.HunterWaitTime or nil
+        if not hide or hide <= 0 then hide = gm.HunterWaitTimeDefault end
         local fight = gm.TimerDefault
         if hide and hide > 0 then GF.cfg.hideSec = math.floor(hide) end
         if fight and fight > 0 then GF.cfg.fightSec = math.floor(fight) end
@@ -1316,7 +1509,8 @@ local function driveGameClock()
         local cur
         if main == 1 then cur = gm.HunterWaitTime elseif main == 2 then cur = gm.CurrentTimer elseif main == 3 then cur = gm.CheckAnswersTime end
         -- the game skipped ahead (everybody pressed Y): while hiding that starts the fight; while fighting it is ignored
-        if GF.held and (main ~= GF.held.main or (cur and cur < GF.held.v - 1.5)) and GF.phase == HIDE then
+        -- (the phase change only: a 2 s hitch lowers the count by itself and looked like a vote)
+        if GF.held and main ~= GF.held.main and GF.phase == HIDE then
             GF.held = nil
             log("skip vote: fight now")
             GF.phaseEnd = now()
@@ -1329,6 +1523,9 @@ local function driveGameClock()
         local v = math.max(left, 1)
         if main == 1 then gm.HunterWaitTime = v elseif main == 2 then gm.CurrentTimer = v elseif main == 3 then gm.CheckAnswersTime = v end
         GF.held = {main = main, v = v}
+        -- fight inside the game's hide phase: its skip vote (Y) would start its search (fresh bodies,
+        -- the dead back in the game): closed, as the game closes it itself (-1)
+        if GF.phase == FIGHT and main == 1 and (gs.MOUEEYO or -1) >= 0 then gs.MOUEEYO = -1 end
         local key = GF.round .. ":" .. GF.phase
         if GF.clockMax ~= key then GF.clockMax = key; gs:SetMaxTimerTime(total) end
         if GF.clockLeft ~= left then GF.clockLeft = left; gs:SetTimerNumber(left) end
@@ -1348,7 +1545,8 @@ function GF.StartRound(match)
     GF.crumbs = {}
     GF.maxAlive = 0
     pcall(function() GF.clearOut() end)              -- defined further down
-    boardTimes()
+    GF.hp = {}; GF.track = {}; GF.lowSince = nil
+    boardTimes(match)
     if not GF.matchRound then bodyAll(true)          -- lobby round: spread out; match: the game placed everybody
     else                                              -- except its hunter, still in the lobby: on the map now
         local taken = {}
@@ -1392,9 +1590,9 @@ function GF.EndRound()
         end)
     end
     later(endSec * 1000, function()
-        if GF.round == r and GF.phase == ENDP and not GF.matchRound then
+        if GF.round == r and (GF.phase == ENDP or GF.phase == IDLE) and not GF.matchRound then
             broadcastPhase(IDLE, 0)
-            later(2500, function() if GF.phase == IDLE then GF.DisarmAll() end end)
+            later(2500, function() if GF.round == r and GF.phase == IDLE then GF.DisarmAll() end end)
         end
     end)
 end
@@ -1406,7 +1604,11 @@ end
 
 function GF.Toggle()
     if not GF.modeOn or not amHost() then return end
-    if GF.phase == IDLE then GF.StartRound(false) else GF.EndRound() end
+    if GF.phase == IDLE then
+        local main; pcall(function() main = gameState().MainGamePhase end)
+        if main and main ~= 0 then return end          -- the game's match is on: it starts our round itself
+        GF.StartRound(false)
+    elseif GF.phase == HIDE or GF.phase == FIGHT then GF.EndRound() end
 end
 
 -- host: everybody back to the body they picked (normal game)
@@ -1418,10 +1620,10 @@ local function clearOut()
         local dead = valid(pawn) and GF.dead[addr(pawn)]
         if isSpectator(pawn) or dead or not valid(pawn) then
             local s = pickSpawn(taken)
-            local me = localPC(); local w = me and me.Pawn
-            if s and valid(w) then
+            local me = localPC()
+            if s and valid(me) then
                 local b
-                pcall(function() b = w:GetWorld():SpawnActor(bodyClass(pc.PlayerState), {X = s.X, Y = s.Y, Z = s.Z + 60}, {Pitch = 0, Yaw = s.yaw or 0, Roll = 0}) end)
+                pcall(function() b = me:GetWorld():SpawnActor(bodyClass(pc.PlayerState), {X = s.X, Y = s.Y, Z = s.Z + 60}, {Pitch = 0, Yaw = s.yaw or 0, Roll = 0}) end)
                 if valid(b) then
                     taken[#taken + 1] = s
                     if valid(pawn) then pcall(function() pawn:K2_DestroyActor() end) end
@@ -1433,7 +1635,7 @@ local function clearOut()
         end
     end
     for _, c in ipairs(GF.corpses) do if valid(c) then pcall(function() c:K2_DestroyActor() end) end end
-    GF.corpses = {}; GF.dead = {}
+    GF.corpses = {}; GF.dead = {}; GF.hp = {}
 end
 GF.clearOut = clearOut
 
@@ -1550,11 +1752,12 @@ local function followMatch()
     elseif main == 0 and prev and prev ~= 0 and GF.matchRound then
         if GF.phase == HIDE or GF.phase == FIGHT then GF.EndRound() end
         GF.matchRound = false
+        local r = GF.round
         later(1500, function()
-            if GF.phase ~= HIDE and GF.phase ~= FIGHT then
+            if GF.round == r and GF.phase ~= HIDE and GF.phase ~= FIGHT then
                 GF.ClearBots()
                 broadcastPhase(IDLE, 0)                       -- end banner off on every machine
-                later(2500, function() if GF.phase ~= HIDE and GF.phase ~= FIGHT then GF.DisarmAll() end end)
+                later(2500, function() if GF.round == r and GF.phase ~= HIDE and GF.phase ~= FIGHT then GF.DisarmAll() end end)
             end
         end)
     end
@@ -1568,14 +1771,19 @@ local function startPendingMatch(main)
 end
 
 function GF.Tick()
-    -- phase messages ride on a gun body; when none is left (back in the lobby) the end screen times out locally
-    if GF.phase == ENDP and now() > GF.phaseEnd + 1 then setPhaseLocal(IDLE, 0) end
     local pc = localPC()
-    if (GF.phase == HIDE or GF.phase == FIGHT) and valid(pc) and isServer(pc) then pcall(GF.advanceRound) end
-    local pawn = pc and pc.Pawn
+    GF.amServer = valid(pc) and isServer(pc) or false
+    -- phase messages ride on a gun body; when none is left (back in the lobby) the end screen times out
+    -- locally (the host later: its own end timer sends the lobby phase and gives the bodies back)
+    if GF.phase == ENDP and now() > GF.phaseEnd + (GF.amServer and 8 or 1) then setPhaseLocal(IDLE, 0) end
+    if (GF.phase == HIDE or GF.phase == FIGHT) and GF.amServer then pcall(GF.advanceRound) end
+    local pawn = valid(pc) and pc.Pawn or nil
+    if not valid(pawn) then pawn = nil end
     -- level travel: forget everything tied to the old world and wait ~3 s before touching the new one
     local world; pcall(function() world = addr(pc:GetWorld()) end)
-    if not world or not valid(pawn) then GF.settle = 0; return end
+    if not world then GF.settle = 0; return end
+    -- no body in the same world (shot dead, a moment before watching): carry on, the host runs the round
+    if not pawn and world ~= GF.worldAddr then GF.settle = 0; return end
     if world ~= GF.worldAddr then
         GF.worldAddr = world; GF.settle = 0
         GF.hud = nil; GF.lastPawn = nil; GF.gunHidden = {}; GF.ammoSaved = {}; GF.bots = {}; GF.botSet = {}
@@ -1586,6 +1794,8 @@ function GF.Tick()
         -- host's messages; a host re-reads mode.txt.
         GF.round = (GF.round or 0) + 1            -- cancels pending round timers
         GF.phase = IDLE; GF.phaseEnd = 0; GF.matchClock = false; GF.kills = {}; GF.hits = {}
+        GF.dead = {}; GF.corpses = {}; GF.hp = {}; GF.held = nil; GF.matchPending = nil; GF.wheel = nil
+        GF.lowSince = nil; GF.maxAlive = 0; GF.track = {}; GF.armFail = {}; GF.ptCache = nil; GF.nextAnchor = nil
         GF.modeOn = false; GF.hostDecided = nil; GF.lastMain = nil; GF.panel = nil; GF.fightText = nil
         return
     end
@@ -1595,16 +1805,10 @@ function GF.Tick()
         pcall(followMatch)
         pcall(function() startPendingMatch(gameState().MainGamePhase) end)
         pcall(driveGameClock)
-        -- the anchor keeps falling (nothing stops a Mover body): put it back long before the kill height
-        if GF.phase ~= IDLE and valid(GF.anchor) and GF.anchorHome then
-            local z = locOf(GF.anchor)
-            if z and z.Z < GF.anchorHome.Z - 40000 then
-                pcall(function() GF.anchor:K2_SetActorLocation(GF.anchorHome, false, {}, true) end)
-            end
-        end
+        if GF.phase ~= IDLE then pcall(renewAnchor) end
         if (GF.phase == HIDE or GF.phase == FIGHT) and not valid(GF.anchor) then ensureAnchor() end
     end
-    if next(GF.pending) then
+    if next(GF.pending) and pawn then
         local inRoom = false
         pcall(function() inRoom = pawn:GetClass():GetFName():ToString():find("cLeon", 1, true) ~= nil end)
         if inRoom then retryHooks() end
@@ -1639,36 +1843,66 @@ function GF.Tick()
         elseif not GF.posing and (GF.gunHidden[addr(pawn)] or GF.ammoSaved[addr(pawn)] ~= nil) then setGunVisible(pawn, true); setAmmo(pawn, true) end
     end
     -- host: nobody fires during the hide phase
-    if GF.phase == HIDE and valid(pawn) and isServer(pawn) then
-        for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do if valid(h) and addr(h) ~= addr(pawn) and not GF.relays[addr(h)] then setAmmo(h, false) end end
-    elseif GF.phase ~= HIDE and valid(pawn) and isServer(pawn) and next(GF.ammoSaved) then
+    if GF.phase == HIDE and GF.amServer then
+        local myA = pawn and addr(pawn)
+        for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do if valid(h) and addr(h) ~= myA and not GF.relays[addr(h)] then setAmmo(h, false) end end
+    elseif GF.phase ~= HIDE and GF.amServer and next(GF.ammoSaved) then
         local posingA = GF.posing and valid(GF.posing.pawn) and addr(GF.posing.pawn)
         for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
             if valid(h) and GF.ammoSaved[addr(h)] ~= nil and addr(h) ~= posingA then setAmmo(h, true) end
         end
     end
     local alive = {}
-    for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do if valid(h) then if GF.phase ~= IDLE then applySize(h) end; alive[addr(h)] = true end end
+    local track = GF.amServer and GF.phase == FIGHT
+    local t = msNow()
+    for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
+        if valid(h) then
+            if GF.phase ~= IDLE then applySize(h) end
+            local a = addr(h)
+            alive[a] = true
+            -- host: how fast each gun body moves (for the lag check of a hit); a jump (new body) is not a move
+            if track then
+                local l, tr = locOf(h), GF.track[a]
+                if l then
+                    local v
+                    if tr and t > tr.t then
+                        local k = 1000 / (t - tr.t)
+                        v = {X = (l.X - tr.l.X) * k, Y = (l.Y - tr.l.Y) * k, Z = (l.Z - tr.l.Z) * k}
+                        local sp = v.X * v.X + v.Y * v.Y + v.Z * v.Z
+                        if sp > 1500 * 1500 or sp < 50 * 50 then v = nil end
+                    end
+                    GF.track[a] = {l = l, t = t, v = v}
+                end
+            end
+        end
+    end
     for a in pairs(GF.hits) do if not alive[a] then GF.hits[a] = nil end end
+    for a in pairs(GF.track) do if not alive[a] then GF.track[a] = nil end end
     updateVisibility(pawn)
     if GF.phase == FIGHT or GF.phase == ENDP then linkHusks() elseif GF.phase == IDLE and next(GF.linked) then GF.linked = {} end
     updateHud(pawn, pc)
     if #GF.bots > 0 then tickBots() end
     GF.crumbTick = (GF.crumbTick or 0) + 1
-    if GF.phase ~= IDLE and GF.crumbTick % 10 == 0 and valid(pawn) and isServer(pawn) then recordCrumbs() end
+    if GF.phase ~= IDLE and GF.crumbTick % 10 == 0 and GF.amServer then recordCrumbs() end
     -- host: the fight is over when one is left standing (counted once two or more were in it)
-    if GF.cfg.enabled and GF.phase == FIGHT and not GF.sending and valid(pawn) and isServer(pawn) then
+    if GF.cfg.enabled and GF.phase == FIGHT and not GF.sending and GF.amServer then
+        -- in = any player with a body that is not out (one still being armed counts too)
         local n = 0
         for _, c in ipairs(FindAllOf("PlayerController") or {}) do
             local p; pcall(function() p = c.Pawn end)
-            if isGunBody(p) and not GF.dead[addr(p)] then n = n + 1 end
+            if valid(p) and not isSpectator(p) and not GF.dead[addr(p)] then n = n + 1 end
         end
         for _, bt in ipairs(GF.bots) do if valid(bt.pawn) and not GF.dead[addr(bt.pawn)] then n = n + 1 end end
         GF.maxAlive = math.max(GF.maxAlive or 0, n)
         if GF.maxAlive >= 2 and n <= 1 then
-            log("one left standing: fight over")
-            GF.EndRound()
-        end
+            -- held for a second, so a body being swapped can never end the fight
+            GF.lowSince = GF.lowSince or msNow()
+            if msNow() - GF.lowSince >= 1000 then
+                GF.lowSince = nil
+                log("one left standing: fight over")
+                GF.EndRound()
+            end
+        else GF.lowSince = nil end
     end
     -- every machine: out and watching → follow somebody still in the fight, not the own dead body
     if isSpectator(pawn) and GF.phase == FIGHT and msNow() >= (GF.specCheck or 0) then
@@ -1691,13 +1925,13 @@ function GF.Tick()
         end
     end
     -- host: hide = normal bodies, fight = gun bodies, also for anybody the game respawned
-    if GF.cfg.enabled and valid(pawn) and isServer(pawn) then
+    if GF.cfg.enabled and GF.amServer then
         local arming = (GF.phase == FIGHT and not GF.sending) or (GF.sending and GF.sending.p == FIGHT)
         local hiding = GF.phase == HIDE and not GF.sending
         for _, c in ipairs(FindAllOf("PlayerController") or {}) do
             local p = c.Pawn
             if valid(p) and not GF.dead[addr(p)] and not isSpectator(p) then
-                if arming and not isGunBody(p) then
+                if arming and not isGunBody(p) and msNow() >= (GF.armFail[addr(c)] or 0) then
                     if armOne(c, p) then log("armed " .. c:GetFName():ToString()) end
                 elseif hiding and isHunter(p) then
                     local l = locOf(p)
@@ -1733,9 +1967,21 @@ if not GF.keysV3 and not GF.flags.nokeys then
     bind(Key.F9, function() GF.AddBots(2) end)
     -- test only (word "test" in gf_flags.txt): F6 = the host dies, to check the respawn
     if GF.flags.test then
+        -- F6 = the host takes a hit (two kill), through the real hit path; F5 = the host hits the nearest bot
         bind(Key.F6, function()
             local pc = localPC(); local p = pc and pc.Pawn
-            if isGunBody(p) and isServer(p) and GF.phase == FIGHT and not GF.dead[addr(p)] then kill(p, p) end
+            if isGunBody(p) and isServer(p) and GF.phase == FIGHT and not GF.dead[addr(p)] then applyHit(p, p) end
+        end)
+        bind(Key.F5, function()
+            local pc = localPC(); local p = pc and pc.Pawn
+            if not (isGunBody(p) and isServer(p) and GF.phase == FIGHT) then return end
+            local l, best, bd = locOf(p), nil, nil
+            for _, bt in ipairs(GF.bots) do
+                local b = bt.pawn
+                local bl = valid(b) and not GF.dead[addr(b)] and locOf(b)
+                if bl and l and (not bd or d2(bl, l) < bd) then best, bd = b, d2(bl, l) end
+            end
+            if best then applyHit(p, best) end
         end)
     end
     bind(Key.E, function() GF.Pose() end)
@@ -1794,4 +2040,4 @@ function GF.checkUpdate()
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v12 (shot dead = out, watch the others; last one standing wins; hunter to the map sooner, game clock replicated; no shooting during E; E pose 1 s, camera behind; gun body = hiding size, respawn fix, hunter hides too, clock fix, R hide only, held pose)")
+log("loaded v13 (stability: hits/winner from the host on every screen, no hits on hidden bodies, host runs the round while out, skip vote closed in the fight; shot dead = out, watch the others; last one standing wins; hunter to the map sooner, game clock replicated; no shooting during E; E pose 1 s, camera behind; gun body = hiding size, respawn fix, hunter hides too, clock fix, R hide only, held pose)")
