@@ -620,17 +620,26 @@ local function setGunVisible(pawn, on)
     MeshCompCls = valid(MeshCompCls) and MeshCompCls or StaticFindObject("/Script/Engine.MeshComponent")
     if on then
         if not rec then return end
-        -- the first-person arms only while the camera is first person (the game hides them in third
-        -- person); skipped ones stay listed, and the tick shows them once the view is first person again
+        -- only the parts of the view the camera is in: the first-person arms with their gun while the
+        -- camera is first person (the game hides them in third person). My own body in first person
+        -- also keeps its third-person gun (Gun1, on the body's hands) hidden: the game hides it there,
+        -- and showing it gave two guns on screen (v17: the Paint Bomb came to me in first person).
+        -- Other bodies are seen from outside: their third-person gun shows whatever their view.
+        -- Skipped parts stay listed; the tick shows them once the view fits.
         local fps = true
         pcall(function() fps = pawn.CurrentViewMode:ToString() == "FPS" end)
+        local mine = false
+        pcall(function() local me = localPC(); me = me and me.Pawn; mine = valid(me) and addr(me) == a end)
         local keep = {}
         pcall(function()
             for _, c in ipairs(pawn:K2_GetComponentsByClass(MeshCompCls)) do
                 c = c:get()
                 local n = valid(c) and c:GetFName():ToString()
-                if n and rec.set[n] and not c:IsVisible() then
-                    if fps or not isFirstPerson(c) then c:SetVisibility(true, false) else keep[n] = true end
+                if n and rec.set[n] then
+                    local fp = isFirstPerson(c)
+                    local fits = (fp and fps) or (not fp and not (fps and mine))
+                    if not fits then keep[n] = true
+                    elseif not c:IsVisible() then c:SetVisibility(true, false) end
                 end
             end
         end)
@@ -2693,4 +2702,4 @@ function GF.checkUpdate()
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v17 (crash fix: no kept component objects; the game's font on the mod texts; bots without name tags; board dots; mode name bottom right; spectate bar off after a match, BOT when watching a bot; Color War board lists bots; v16: review fixes; v15: mode on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
+log("loaded v18 (two guns in first person fixed: my third-person gun stays hidden there; v17: crash fix: no kept component objects; the game's font on the mod texts; bots without name tags; board dots; mode name bottom right; spectate bar off after a match, BOT when watching a bot; Color War board lists bots; v16: review fixes; v15: mode on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
