@@ -604,19 +604,21 @@ end
 local function setGunVisible(pawn, on)
     local a = addr(pawn)
     if on then
-        -- the first-person arms only while the camera is first person (the game hides them in third person)
+        -- the first-person arms only while the camera is first person (the game hides them in third
+        -- person); skipped ones stay listed, and the tick shows them once the view is first person again
         local fps = true
         pcall(function() fps = pawn.CurrentViewMode:ToString() == "FPS" end)
+        local keep = {}
         for _, c in ipairs(GF.gunHidden[a] or {}) do
             pcall(function()
                 if not valid(c) then return end
                 local n = c:GetFName():ToString()
                 local p = c:GetAttachParent()
                 local firstPerson = n == "LocalViewBody" or (valid(p) and p:GetFName():ToString() == "LocalViewBody")
-                if fps or not firstPerson then c:SetVisibility(true, false) end
+                if fps or not firstPerson then c:SetVisibility(true, false) else keep[#keep + 1] = c end
             end)
         end
-        GF.gunHidden[a] = nil
+        GF.gunHidden[a] = #keep > 0 and keep or nil
         return
     end
     MeshCompCls = valid(MeshCompCls) and MeshCompCls or StaticFindObject("/Script/Engine.MeshComponent")
@@ -920,7 +922,10 @@ function bombHolds(h)
     if GF.bombState ~= 1 then return false end
     local k = bodyKey(h)
     if k > 0 then return k == GF.bombKey end
-    return GF.bombKey == 0
+    if GF.bombKey ~= 0 or GF.dead[addr(h)] then return false end
+    local hidden = false
+    pcall(function() hidden = h.bHidden == true end)
+    return not hidden
 end
 -- may this gun body shoot now? (hide: nobody; Paint Bomb fight: the holder only)
 function canShootNow(h)
@@ -996,10 +1001,13 @@ function bombTick()
     if not b then GF.bomb = {nextMs = msNow() + 3000}; return end
     local t = msNow()
     if b.h ~= nil then
-        if not valid(b.h) or GF.dead[addr(b.h)] or isSpectator(b.h) then
+        local lost = not valid(b.h) or GF.dead[addr(b.h)] or isSpectator(b.h)
+        local moved = not lost and (b.key or 0) > 0 and bodyKey(b.h) ~= b.key   -- old body left behind empty
+        if lost or moved then
             -- the holder got a new body, or left: find them again, else a new bomb soon
             local nb = bodyOfKey(b.key)
             if nb and not GF.dead[addr(nb)] then b.h = nb
+            elseif moved then -- not found yet (body swap in progress): look again next tick
             else
                 b.h = nil; b.endMs = nil; b.passer = nil; b.from = nil; b.nextMs = t + 1500
                 bombSend(3, 0)
@@ -1094,9 +1102,11 @@ function teamAssign()
     local c = teamCounts()
     log("teams: red " .. c[1] .. ", blue " .. c[2])
 end
+-- conv: nil/false = just the colour; true = switched (no point); a key = painted over by that player (a point)
 local function teamSend(key, conv)
     local t = GF.hostTeams[key]
-    if t then anchorMsg(TEAMBASE + t * 1000000 + (conv and 1000 or 0) + key) end
+    local c = conv == true and key or (type(conv) == "number" and conv or 0)
+    if t then anchorMsg(TEAMBASE + t * 1000000 + c * 1000 + key) end
 end
 local function countSend() local c = teamCounts(); anchorMsg(COUNTBASE + math.min(c[1], 999) * 1000 + math.min(c[2], 999)) end
 -- host, every tick of a Color War round: a newcomer joins the smaller colour; one player's colour and
@@ -1132,14 +1142,12 @@ local function teamHit(shooter, victim)
     -- painted over: the shooter's colour now, full health again
     GF.hp[a] = nil
     if vk > 0 then GF.hostTeams[vk] = st else GF.botTeam[a] = st; GF.teamMarked[a] = tostring(st) end
-    local logged = false
-    pcall(function()
-        local gs = gameState()
-        local sps, vps = shooter.PlayerState, victim.PlayerState
-        if gs and valid(sps) and valid(vps) then gs:KillLog(sps, vps); logged = true end   -- the kill feed, a point for the shooter
-    end)
-    if not logged then pcall(function() addKill(nameOf(shooter.PlayerState)) end) end
-    if vk > 0 then teamSend(vk, true) end
+    -- no game KillLog here: the victim stays in the round (KillLog belongs to the game's "found")
+    if vk > 0 and sk > 0 then teamSend(vk, sk)                       -- every machine: a point for the shooter
+    else
+        pcall(function() addKill(nameOf(shooter.PlayerState)) end)    -- a bot in it: the host's board only
+        if vk > 0 then teamSend(vk, true) end
+    end
     countSend()
     log("painted over: " .. (vk > 0 and nameOf(psByKey(vk)) or "BOT") .. " is " .. TEAM_NAMES[st] .. " now")
 end
@@ -1148,7 +1156,8 @@ function onTeamMsg(v)
     local team, conv, key = v // 1000000, (v // 1000) % 1000, v % 1000
     if key <= 0 or (team ~= 1 and team ~= 2) then return end
     GF.teams[key] = team
-    if conv == 1 then
+    if conv > 0 then
+        if conv ~= key then pcall(function() addKill(nameOf(psByKey(conv))) end) end
         local body = bodyOfKey(key)
         if body then
             local a = addr(body)
@@ -2431,7 +2440,7 @@ function GF.Tick()
     -- host, Color War: over when one colour has everybody (nobody is ever out)
     if GF.cfg.enabled and GF.phase == FIGHT and not GF.sending and GF.amServer and GF.kind == KIND_TEAM then
         local c = teamCounts()
-        if c[1] + c[2] >= 2 and (c[1] == 0 or c[2] == 0) then
+        if c[1] + c[2] >= 1 and (c[1] == 0 or c[2] == 0) then
             GF.lowSince = GF.lowSince or msNow()
             if msNow() - GF.lowSince >= 1000 then
                 GF.lowSince = nil
@@ -2592,4 +2601,4 @@ function GF.checkUpdate()
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v15 (mod modes on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
+log("loaded v16 (review fixes: bomb follows a body swap, FPS arms come back, Color War points without KillLog; v15: mode on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
