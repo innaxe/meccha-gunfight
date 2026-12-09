@@ -19,7 +19,7 @@ local DEFAULTS = {
     damage = 50,         -- 2 hits to die
     respawnSec = 4,
     bloodScale = 1.0,
-    poseSec = 0.5,
+    poseSec = 1.0,
     poseLockSec = 0.5,
     forceTps = false,    -- first person (the game's paint mode still shows your body)
     hideSec = 30,
@@ -937,8 +937,21 @@ local function gunPose(pawn)
     if valid(m) then playMontage(pawn, m) end
 end
 
--- E (fight): a quick dodge pose; the gun drops for that moment in first person, the others see the pose.
--- Locked by time, so nothing can leave it stuck.
+-- camera for a pose, right after switching to third person: the game's third person sits on the
+-- shoulder at 170 (its tick eases the arm to TPS_CameraDistance); pull back behind the body to see
+-- the whole pose, scaled with its size. The next third-person switch sets 170 again; first person
+-- puts the offset back to 0.
+local function poseCamera(pawn)
+    pcall(function()
+        local ms = 1.1; pcall(function() ms = pawn.Mesh.RelativeScale3D.X end)
+        pawn.TPS_CameraDistance = math.max(150, 300 * ms)
+        local arm = pawn.SpringArm
+        if valid(arm) then arm.SocketOffset = {X = 0, Y = 0, Z = 35 * ms} end
+    end)
+end
+
+-- E (fight): a 1 s dodge pose. From first person the camera jumps behind the body for the pose and
+-- comes back after it; the others see the pose. Locked by time, so nothing can leave it stuck.
 GF.poseUntil = 0
 function GF.Pose()
     if GF.phase ~= FIGHT and GF.phase ~= HIDE then return end
@@ -949,15 +962,24 @@ function GF.Pose()
     local m = randomPose(); if not valid(m) then log("pose: animation missing"); return end
     local poseMs = math.floor(GF.cfg.poseSec * 1000)
     GF.poseUntil = msNow() + poseMs + math.floor(GF.cfg.poseLockSec * 1000)
+    local wasFps = false
+    pcall(function() wasFps = pawn.CurrentViewMode:ToString() == "FPS" end)
     GF.posing = {pawn = pawn, m = m}
     playMontage(pawn, m)
-    setGunVisible(pawn, false)
+    if wasFps then
+        setView(pawn, "TPS")
+        poseCamera(pawn)
+    end
+    setGunVisible(pawn, false)            -- after the switch: going third person shows the gun again
     later(poseMs, function()
         GF.posing = nil
         pcall(function()
             if valid(pawn) then
                 stopMontage(pawn, m)
                 if GF.phase ~= HIDE then setGunVisible(pawn, true); gunPose(pawn) end
+                -- back to first person (still this player's body, still fighting)
+                local pc2 = localPC(); local now = pc2 and pc2.Pawn
+                if wasFps and GF.phase == FIGHT and valid(now) and addr(now) == addr(pawn) then setView(pawn, "FPS") end
             end
         end)
     end)
@@ -1501,7 +1523,7 @@ function GF.Tick()
         -- a pose held over from the hide phase: keep holding it, third person, until the first shot
         if GF.phase == FIGHT and not GF.dance and not GF.posing and GF.adoptUntil and msNow() < GF.adoptUntil then
             local m = activeEmote(pawn)
-            if m then GF.dance = {pawn = pawn, m = m, view = true}; GF.adoptUntil = nil; setView(pawn, "TPS") end
+            if m then GF.dance = {pawn = pawn, m = m, view = true}; GF.adoptUntil = nil; setView(pawn, "TPS"); poseCamera(pawn) end
         end
         -- the camera is set when the body or the phase changes; after that it is the player's
         -- (right mouse switches first/third person; forcing it every tick fought that)
@@ -1630,4 +1652,4 @@ function GF.checkUpdate()
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v8 (gun body = hiding size, respawn fix, hunter hides too, clock fix, R hide only, held pose)")
+log("loaded v9 (E pose 1 s, camera behind; gun body = hiding size, respawn fix, hunter hides too, clock fix, R hide only, held pose)")
