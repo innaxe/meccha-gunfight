@@ -1,0 +1,2 @@
+Scripts/main.lua
+update.ps1
