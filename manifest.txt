@@ -1,2 +1,3 @@
-Scripts/main.lua
-update.ps1
+version 7
+4d2893926dbb2b3c6f97631fe47f5a9f0a916be8225549b43bc37088842d900c Scripts/main.lua
+faaf59a305155057642a91bf8f27ab6db4ea0909565b815832682aa572cd62b6 update.ps1
