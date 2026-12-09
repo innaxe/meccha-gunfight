@@ -49,7 +49,17 @@ if GF.modeOn == nil then GF.modeOn = false end
 local IDLE, HIDE, FIGHT, ENDP, MODEOFF = 0, 1, 2, 3, 4
 local MAGIC = 917000000
 local HITBASE = 930000000     -- + n hits * 1e6 + shooter key * 1000 + victim key (the game's seeds are 0-9999)
-local WINBASE = 940000000     -- + kind * 1e6 + kills * 1000 + winner key
+local WINBASE = 940000000     -- + kind * 1e6 + kills * 1000 + winner key (kind 1 last alive, 2 kills, 3 team, 4 draw)
+local BOMBBASE = 950000000    -- Paint Bomb: + what * 1e6 + tenths of a second left * 1000 + holder key (1 holds, 2 went off, 3 next one soon)
+local TEAMBASE = 960000000    -- Color War: + team * 1e6 + painted over now (0/1) * 1000 + player key
+local COUNTBASE = 970000000   -- Color War: + red * 1000 + blue
+-- the mod's modes (board entries 5, 6, 7). The phase message carries it, so every machine knows.
+local KIND_GUN, KIND_BOMB, KIND_TEAM = 0, 1, 2
+local KIND_NAMES = {[0] = "GUNFIGHT", [1] = "PAINT BOMB", [2] = "COLOR WAR"}
+if GF.kind == nil then GF.kind = KIND_GUN end
+local TEAM_COLORS = {{R = 1.00, G = 0.05, B = 0.05}, {R = 0.05, G = 0.35, B = 1.00}}
+local TEAM_NAMES = {"RED", "BLUE"}
+local BOMB_COLOR = {R = 1.00, G = 0.45, B = 0.00}
 
 local function log(s)
     print("[Gunfight] " .. s .. "\n")
@@ -78,14 +88,27 @@ pcall(function()
     if f then for w in f:read("a"):gmatch("%a+") do GF.flags[w] = true end; f:close() end
 end)
 GF.debug = GF.flags.debug or false
+-- the version this code is (read at load, before the updater may write a newer number)
+GF.version = GF.version or 0
+pcall(function()
+    local f = io.open(GF.dir .. "version.txt", "r")
+    if f then GF.version = tonumber((f:read("a") or ""):match("%d+")) or 0; f:close() end
+end)
 -- the host's board choice is remembered in mode.txt; a fresh install starts OFF (normal game)
-local function savedModeOn()
-    local on = false
-    pcall(function() local f = io.open(GF.dir .. "mode.txt", "r"); if f then on = f:read("a"):find("on", 1, true) ~= nil; f:close() end end)
-    return on
+local function savedMode()
+    local on, kind = false, KIND_GUN
+    pcall(function()
+        local f = io.open(GF.dir .. "mode.txt", "r")
+        if f then
+            local w = (f:read("a") or ""):match("%a+") or ""; f:close()
+            if w == "on" then on = true elseif w == "bomb" then on, kind = true, KIND_BOMB elseif w == "team" then on, kind = true, KIND_TEAM end
+        end
+    end)
+    return on, kind
 end
-local function saveMode(on)
-    pcall(function() local f = io.open(GF.dir .. "mode.txt", "w"); if f then f:write(on and "on" or "off"); f:close() end end)
+local function saveMode(on, kind)
+    local w = (not on and "off") or (kind == KIND_BOMB and "bomb") or (kind == KIND_TEAM and "team") or "on"
+    pcall(function() local f = io.open(GF.dir .. "mode.txt", "w"); if f then f:write(w); f:close() end end)
 end
 
 local function valid(o) return o ~= nil and o.IsValid ~= nil and o:IsValid() end
@@ -572,14 +595,27 @@ local function isGunComp(pawn, c)
     local n = c:GetFName():ToString():lower()
     if n == "mesh" or n:find("paint") then return false end
     for _, w in ipairs(GUNWORDS) do if n:find(w, 1, true) then return true end end
+    if n == "localviewbody" then return true end                -- first person: the arms with the gun
     local parent; pcall(function() parent = c:GetAttachParent() end)
+    if valid(parent) and parent:GetFName():ToString() == "LocalViewBody" then return true end   -- ...and the gun in them
     return valid(parent) and addr(parent) == addr(pawn.Mesh)   -- props held in the body's hands
 end
 
 local function setGunVisible(pawn, on)
     local a = addr(pawn)
     if on then
-        for _, c in ipairs(GF.gunHidden[a] or {}) do pcall(function() if valid(c) then c:SetVisibility(true, false) end end) end
+        -- the first-person arms only while the camera is first person (the game hides them in third person)
+        local fps = true
+        pcall(function() fps = pawn.CurrentViewMode:ToString() == "FPS" end)
+        for _, c in ipairs(GF.gunHidden[a] or {}) do
+            pcall(function()
+                if not valid(c) then return end
+                local n = c:GetFName():ToString()
+                local p = c:GetAttachParent()
+                local firstPerson = n == "LocalViewBody" or (valid(p) and p:GetFName():ToString() == "LocalViewBody")
+                if fps or not firstPerson then c:SetVisibility(true, false) end
+            end)
+        end
         GF.gunHidden[a] = nil
         return
     end
@@ -618,16 +654,26 @@ end
 -- ---------- phases ----------
 local function now() return os.time() end
 
-local function setPhaseLocal(p, secs)
+local function setPhaseLocal(p, secs, kind)
+    if kind and p ~= MODEOFF then GF.kind = kind end
     if p == MODEOFF then GF.modeOn = false; p = IDLE else GF.modeOn = true end
     GF.phase = p
     GF.phaseEnd = now() + (secs or 0)
-    if p == HIDE then GF.kills = {}; GF.hits = {}; GF.shapes = {} end    -- addresses get reused by new bodies
+    if p == HIDE then
+        GF.kills = {}; GF.hits = {}; GF.shapes = {}    -- addresses get reused by new bodies
+        GF.teams = {}; GF.teamCount = nil; GF.teamMarked = {}; GF.teamFlash = nil
+        GF.bombState = 0; GF.bombKey = 0; GF.boom = nil
+    end
+    if p == FIGHT then GF.fightAt = msNow() end
     GF.matchClock = false
     pcall(function() GF.matchClock = p ~= IDLE and gameState().MainGamePhase ~= 0 end)
     local pc = localPC(); local me = pc and pc.Pawn
     if isHunter(me) then
-        if p == HIDE then setView(me, "TPS") elseif p == FIGHT then setGunVisible(me, true); setAmmo(me, true); setView(me, "FPS") end
+        if p == HIDE then setView(me, "TPS")
+        elseif p == FIGHT then
+            if GF.kind ~= KIND_BOMB then setGunVisible(me, true); setAmmo(me, true) end   -- bomb: only its holder
+            setView(me, "FPS")
+        end
     end
     GF.viewUntil = msNow() + 1500; GF.posing = nil
     if p ~= FIGHT then GF.dance = nil end
@@ -643,7 +689,18 @@ local function setPhaseLocal(p, secs)
             end
         end
         local kind, kills, key = 0, 0, 0
-        if n == 1 then
+        if GF.kind == KIND_TEAM then
+            -- Color War: the colour with more players (all of them, or most when the time ran out)
+            local c = (GF.amServer and GF.teamCounts and GF.teamCounts()) or GF.teamCount or {0, 0}
+            if c[1] ~= c[2] then
+                local t = c[1] > c[2] and 1 or 2
+                GF.winner = TEAM_NAMES[t] .. " TEAM  " .. c[t] .. " PLAYERS"
+                kind, kills, key = 3, math.min(c[t], 999), t
+            else
+                GF.winner = "DRAW  " .. c[1] .. " - " .. c[2]
+                kind, kills = 4, math.min(c[1], 999)
+            end
+        elseif n == 1 then
             GF.winner = (lastPS and nameOf(lastPS) or "BOT") .. "  LAST ALIVE"
             kind, key = 1, keyOf(lastPS)
         else
@@ -666,7 +723,7 @@ local function sendPhase(carrier, p, secs)
     local m = muzzleOf(carrier)
     GF.winSeed = nil
     local ok, e = pcall(function()
-        carrier["SpawnShotEffect(Client)"](carrier, m, false, {Pitch = 0, Yaw = 0, Roll = 0}, MAGIC + p * 100000 + secs)
+        carrier["SpawnShotEffect(Client)"](carrier, m, false, {Pitch = 0, Yaw = 0, Roll = 0}, MAGIC + p * 100000 + (GF.kind or 0) * 10000 + math.min(secs, 9999))
     end)
     if not ok then log("broadcast failed " .. tostring(e)); setPhaseLocal(p, secs) end
     -- the round is over: the host's winner to everybody (a friend may have missed the last kill)
@@ -774,13 +831,13 @@ local function kill(victim, shooter)
     local shape = GF.shapes[a] or shapeOf(victim)
     pcall(function() victim:Ragdoll() end)
     pcall(function() victim:SpawnDeathSplash() end)
-    local logged = false
-    pcall(function()
+    local logged = addr(shooter) == a        -- went off by itself (a bomb nobody passed): no kill to count
+    if not logged then pcall(function()
         local gs = FindFirstOf("BP_GameState_cLeon_C")
         local sps, vps = shooter.PlayerState, victim.PlayerState
         if not valid(vps) then pcall(function() vps = victim.LastMyPlayerState end) end
         if valid(gs) and valid(sps) and valid(vps) then gs:KillLog(sps, vps); logged = true end   -- kill feed + score on every machine
-    end)
+    end) end
     if not logged then pcall(function() addKill(nameOf(shooter.PlayerState)) end) end   -- bots: counted on the host only
     -- out for the rest of the round (no respawn): a moment on the ground, then the game's own spectator
     -- watching the others (as a found hider in the normal game: click = next player). The body stays,
@@ -820,6 +877,340 @@ local function applyHit(shooter, victim)
     end
     if hp <= 0 then kill(victim, shooter) end
 end
+
+-- ---------- Paint Bomb and Color War (v14) ----------
+-- Same round as Gunfight (hide, fight, end); the fight differs. The host runs it and tells every
+-- machine on the anchor (BOMBBASE / TEAMBASE / COUNTBASE messages, also run on the host itself).
+-- used further down (one local statement); the helpers stay inside the do block below
+local myKey, bombHolds, canShootNow, beep, bombTick, onBombMsg, teamOf, teamCounts, teamAssign, teamTick, onTeamMsg, onCountMsg, teamMarks, shotHit, testSelf, testPass
+do
+GF.bombState = GF.bombState or 0     -- every machine: 0 none, 1 somebody holds it, 3 the next one comes soon
+GF.bombKey = GF.bombKey or 0         -- every machine: the holder's player key (0 = a bot)
+GF.teams = GF.teams or {}            -- every machine, from the host: [player key] = 1 red / 2 blue
+GF.hostTeams = GF.hostTeams or {}    -- host: the real teams [player key]
+GF.botTeam = GF.botTeam or {}        -- host: [bot body address] = team
+GF.teamMarked = GF.teamMarked or {}  -- every machine: [body address] = the team colour painted on it here
+GF.gunVis = GF.gunVis or {}          -- every machine: [body address] = false while its gun is hidden here
+
+local function bodyKey(h) local ps; pcall(function() ps = h.PlayerState end); return keyOf(ps) end
+function myKey() local pc = localPC(); local k = 0; if valid(pc) then pcall(function() k = keyOf(pc.PlayerState) end) end; return k end
+-- a player's gun body, as this machine sees it
+local function bodyOfKey(key)
+    if not key or key <= 0 then return nil end
+    for _, c in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
+        if valid(c) and not GF.relays[addr(c)] then
+            local ps; pcall(function() ps = c.PlayerState end)
+            if valid(ps) and keyOf(ps) == key then return c end
+        end
+    end
+end
+-- host: a message to every machine (this one too) on the anchor, once every machine knows it
+local function anchorMsg(sd)
+    local an = GF.anchor
+    if not (valid(an) and isLoud(an)) then return false end
+    local ok = pcall(function() an["SpawnShotEffect(Client)"](an, muzzleOf(an), false, {Pitch = 0, Yaw = 0, Roll = 0}, sd) end)
+    return ok
+end
+
+-- does this body hold the bomb? host: exactly; friends: by player key (a bot holding it: any bot)
+function bombHolds(h)
+    if GF.kind ~= KIND_BOMB or GF.phase ~= FIGHT or not valid(h) then return false end
+    local b = GF.bomb
+    if GF.amServer and b then return valid(b.h) and addr(b.h) == addr(h) end
+    if GF.bombState ~= 1 then return false end
+    local k = bodyKey(h)
+    if k > 0 then return k == GF.bombKey end
+    return GF.bombKey == 0
+end
+-- may this gun body shoot now? (hide: nobody; Paint Bomb fight: the holder only)
+function canShootNow(h)
+    if GF.phase == HIDE then return false end
+    if GF.kind == KIND_BOMB and GF.phase == FIGHT then return bombHolds(h) end
+    return true
+end
+
+-- the game's trigger click, higher each second: the last 5 seconds of a bomb
+local tickSound, GPS
+function beep(pitch)
+    if GF.flags.nosound then return end
+    if not valid(tickSound) then
+        pcall(function() LoadAsset("/Game/audios/cLeon/game/SC_Trigger.SC_Trigger") end)
+        tickSound = StaticFindObject("/Game/audios/cLeon/game/SC_Trigger.SC_Trigger")
+    end
+    GPS = valid(GPS) and GPS or StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    local pc = localPC()
+    if valid(tickSound) and valid(GPS) and valid(pc) then
+        pcall(function() GPS:PlaySound2D(pc, tickSound, 1.5, pitch or 1.0, 0.0, nil, nil, true) end)
+    end
+end
+
+-- ----- Paint Bomb (host) -----
+-- One player holds the bomb (the only gun that fires). Shooting somebody passes it on (not straight
+-- back within 2 s). The fuse keeps running across passes; when it runs out the holder goes off and is
+-- out (the one who passed it gets the kill). A new bomb 3 s later. Last one left wins.
+local function bombAlive()
+    local out = {}
+    for _, c in ipairs(FindAllOf("PlayerController") or {}) do
+        local p; pcall(function() p = c.Pawn end)
+        if isGunBody(p) and not GF.dead[addr(p)] then out[#out + 1] = p end
+    end
+    for _, bt in ipairs(GF.bots) do if valid(bt.pawn) and not GF.dead[addr(bt.pawn)] then out[#out + 1] = bt.pawn end end
+    return out
+end
+local function bombSend(what, key)
+    local b = GF.bomb; if not b then return end
+    local ms = (what == 3 and (b.nextMs or 0) or (b.endMs or 0)) - msNow()
+    local ds = math.max(0, math.min(999, math.ceil(ms / 100)))
+    if anchorMsg(BOMBBASE + what * 1000000 + ds * 1000 + (key or 0)) then b.sentAt = msNow() end
+end
+local function bombGive(h, from)
+    local b = GF.bomb
+    if not b.endMs then                                   -- a new bomb: a new fuse (more players, longer)
+        local n = #bombAlive()
+        b.endMs = msNow() + math.max(18, math.min(30, 14 + 2 * n)) * 1000
+    end
+    b.h, b.key = h, bodyKey(h)
+    b.passer = from
+    b.from = from and addr(from) or nil
+    b.fromUntil = msNow() + 2000
+    bombSend(1, b.key)
+    log("bomb: " .. (b.key > 0 and nameOf(psByKey(b.key)) or "BOT") .. (from and " (passed)" or " (new bomb)"))
+end
+local function bombExplode()
+    local b = GF.bomb
+    local h, key, passer = b.h, b.key or 0, b.passer
+    b.h = nil; b.endMs = nil; b.passer = nil; b.from = nil; b.nextMs = msNow() + 3000
+    bombSend(2, key)
+    if not (valid(h) and not GF.dead[addr(h)]) then return end
+    log("bomb: BOOM " .. (key > 0 and nameOf(psByKey(key)) or "BOT"))
+    -- a paint burst where it went off: the game's own shot effect, on every machine
+    pcall(function()
+        local l = locOf(h)
+        if l then h["SpawnShotEffect(Client)"](h, {X = l.X, Y = l.Y, Z = l.Z + 30}, false, {Pitch = 0, Yaw = 0, Roll = 0}, math.random(0, 9999)) end
+    end)
+    if key == 0 then paintAll(h, channel(BOMB_COLOR)) end     -- a bot (players: every machine paints from the message)
+    kill(h, valid(passer) and passer or h)
+end
+function bombTick()
+    local b = GF.bomb
+    if not b then GF.bomb = {nextMs = msNow() + 3000}; return end
+    local t = msNow()
+    if b.h ~= nil then
+        if not valid(b.h) or GF.dead[addr(b.h)] or isSpectator(b.h) then
+            -- the holder got a new body, or left: find them again, else a new bomb soon
+            local nb = bodyOfKey(b.key)
+            if nb and not GF.dead[addr(nb)] then b.h = nb
+            else
+                b.h = nil; b.endMs = nil; b.passer = nil; b.from = nil; b.nextMs = t + 1500
+                bombSend(3, 0)
+                return
+            end
+        end
+        if t >= b.endMs then bombExplode(); return end
+        if t - (b.sentAt or 0) >= 2000 then bombSend(1, b.key) end      -- again now and then (late joiners)
+    elseif t >= (b.nextMs or 0) then
+        local list = bombAlive()
+        if #list >= 2 then bombGive(list[math.random(#list)], nil) end   -- one left: the round ends by itself
+    elseif t - (b.sentAt or 0) >= 2000 then bombSend(3, 0) end
+end
+local function bombHit(shooter, victim)
+    local b = GF.bomb
+    if not (b and valid(b.h) and addr(b.h) == addr(shooter)) then return end
+    if GF.dead[addr(victim)] or not isGunBody(victim) then return end
+    if b.from == addr(victim) and msNow() < (b.fromUntil or 0) then return end    -- not straight back
+    bombGive(victim, shooter)
+end
+-- every machine
+function onBombMsg(v)
+    local what, ds, key = v // 1000000, (v // 1000) % 1000, v % 1000
+    local t = msNow()
+    if what == 1 then
+        local changed = GF.bombState ~= 1 or GF.bombKey ~= key
+        if GF.bombState ~= 1 then GF.bombTotal = math.max(ds, 10) end
+        GF.bombState, GF.bombKey = 1, key
+        local e = t + ds * 100
+        if changed or not GF.bombEnd or math.abs(e - GF.bombEnd) > 700 then GF.bombEnd = e end
+        if changed and key > 0 then
+            local body = bodyOfKey(key)                   -- the new holder gets a splash of bomb paint
+            if body then paintStage(body, nil, 1, v, channel(BOMB_COLOR)) end
+        end
+    elseif what == 2 then
+        GF.bombState, GF.bombKey = 3, 0
+        GF.bombNext = t + 3000
+        GF.boom = {name = key > 0 and nameOf(psByKey(key)) or "BOT", untilMs = t + 3000}
+        local body = bodyOfKey(key)
+        if body then paintAll(body, channel(BOMB_COLOR)) end
+    elseif what == 3 then
+        GF.bombState, GF.bombKey = 3, 0
+        GF.bombNext = t + ds * 100
+    end
+end
+
+-- ----- Color War (host) -----
+-- Two colours. Everybody shoots; no friendly fire. Two hits on an enemy paint them over: they join
+-- the shooter's colour with full health (nobody is ever out). One colour with everybody wins; time up:
+-- the bigger colour.
+local function hostTeamOf(h)
+    local k = bodyKey(h)
+    if k > 0 then return GF.hostTeams[k] end
+    return valid(h) and GF.botTeam[addr(h)] or nil
+end
+-- as this machine knows it (bots: the host only)
+function teamOf(h)
+    local k = bodyKey(h)
+    if k > 0 then return GF.teams[k] end
+    return valid(h) and GF.botTeam[addr(h)] or nil
+end
+local function teamMembers()
+    local out = {}
+    pcall(function()
+        gameState().PlayerArray:ForEach(function(_, e)
+            local ok, ps = pcall(function() return e:get() end)
+            if ok and valid(ps) then out[#out + 1] = {key = keyOf(ps)} end
+        end)
+    end)
+    for _, bt in ipairs(GF.bots) do if valid(bt.pawn) then out[#out + 1] = {bot = addr(bt.pawn)} end end
+    return out
+end
+function teamCounts()
+    local c = {0, 0}
+    for _, m in ipairs(teamMembers()) do
+        local t
+        if m.key then t = GF.hostTeams[m.key] else t = GF.botTeam[m.bot] end
+        if t then c[t] = c[t] + 1 end
+    end
+    return c
+end
+GF.teamCounts = teamCounts
+function teamAssign()
+    GF.hostTeams = {}; GF.botTeam = {}
+    local list = teamMembers()
+    for i = #list, 2, -1 do local j = math.random(i); list[i], list[j] = list[j], list[i] end
+    for i, m in ipairs(list) do
+        local t = ((i - 1) % 2) + 1
+        if m.key then GF.hostTeams[m.key] = t else GF.botTeam[m.bot] = t end
+    end
+    GF.teamRR = 0
+    local c = teamCounts()
+    log("teams: red " .. c[1] .. ", blue " .. c[2])
+end
+local function teamSend(key, conv)
+    local t = GF.hostTeams[key]
+    if t then anchorMsg(TEAMBASE + t * 1000000 + (conv and 1000 or 0) + key) end
+end
+local function countSend() local c = teamCounts(); anchorMsg(COUNTBASE + math.min(c[1], 999) * 1000 + math.min(c[2], 999)) end
+-- host, every tick of a Color War round: a newcomer joins the smaller colour; one player's colour and
+-- the counts go out again in turn (a friend who joined late or missed one catches up)
+function teamTick()
+    local list = teamMembers()
+    for _, m in ipairs(list) do
+        if (m.key and not GF.hostTeams[m.key]) or (m.bot and not GF.botTeam[m.bot]) then
+            local c = teamCounts()
+            local t = c[1] <= c[2] and 1 or 2
+            if m.key then GF.hostTeams[m.key] = t else GF.botTeam[m.bot] = t end
+        end
+    end
+    GF.teamRR = (GF.teamRR or 0) + 1
+    local keys = {}
+    for _, m in ipairs(list) do if m.key then keys[#keys + 1] = m.key end end
+    if #keys > 0 then teamSend(keys[(GF.teamRR % #keys) + 1], false) end
+    if GF.teamRR % 6 == 0 then countSend() end
+end
+local function teamHit(shooter, victim)
+    local st, vt = hostTeamOf(shooter), hostTeamOf(victim)
+    if not st or not vt or st == vt then return end              -- no friendly fire
+    local a = addr(victim)
+    local hp = (GF.hp[a] or GF.cfg.maxHp) - GF.cfg.damage
+    local vk, sk = bodyKey(victim), bodyKey(shooter)
+    if vk > 0 then
+        local n = math.max(1, math.min(9, math.floor((GF.cfg.maxHp - hp) / GF.cfg.damage + 0.5)))
+        anchorMsg(HITBASE + n * 1000000 + sk * 1000 + vk)          -- every machine paints it in the shooter's colour
+    else
+        paintStage(victim, nil, hp <= 0 and 3 or 1, msNow(), channel(TEAM_COLORS[st]))   -- a bot: the host only
+    end
+    if hp > 0 then GF.hp[a] = hp; return end
+    -- painted over: the shooter's colour now, full health again
+    GF.hp[a] = nil
+    if vk > 0 then GF.hostTeams[vk] = st else GF.botTeam[a] = st; GF.teamMarked[a] = tostring(st) end
+    local logged = false
+    pcall(function()
+        local gs = gameState()
+        local sps, vps = shooter.PlayerState, victim.PlayerState
+        if gs and valid(sps) and valid(vps) then gs:KillLog(sps, vps); logged = true end   -- the kill feed, a point for the shooter
+    end)
+    if not logged then pcall(function() addKill(nameOf(shooter.PlayerState)) end) end
+    if vk > 0 then teamSend(vk, true) end
+    countSend()
+    log("painted over: " .. (vk > 0 and nameOf(psByKey(vk)) or "BOT") .. " is " .. TEAM_NAMES[st] .. " now")
+end
+-- every machine
+function onTeamMsg(v)
+    local team, conv, key = v // 1000000, (v // 1000) % 1000, v % 1000
+    if key <= 0 or (team ~= 1 and team ~= 2) then return end
+    GF.teams[key] = team
+    if conv == 1 then
+        local body = bodyOfKey(key)
+        if body then
+            local a = addr(body)
+            paintAll(body, channel(TEAM_COLORS[team]))
+            GF.teamMarked[a] = team .. (GF.linked[a] and "L" or "")
+            GF.hits[a] = 0
+        end
+        if key == myKey() then GF.teamFlash = msNow() + 3000 end
+    end
+end
+function onCountMsg(v) GF.teamCount = {v // 1000, v % 1000} end
+-- every machine: my teammates wear my colour on my screen (the others' screens show them as they
+-- painted themselves). Once the body shows its hiding paint (linked), or after 4 s without one.
+function teamMarks(myPawn)
+    local mt = GF.teams[myKey()]
+    if not mt then return end
+    local myA = valid(myPawn) and addr(myPawn) or nil
+    local late = GF.fightAt and msNow() - GF.fightAt > 4000
+    for _, c in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
+        local a = valid(c) and addr(c)
+        if a and a ~= myA and not GF.relays[a] and teamOf(c) == mt then
+            local linked = GF.linked[a] ~= nil
+            local tag = mt .. (linked and "L" or "")
+            if GF.teamMarked[a] ~= tag and (linked or late or not hasPS(c)) then
+                paintAll(c, channel(TEAM_COLORS[mt]))
+                GF.teamMarked[a] = tag
+            end
+        end
+    end
+end
+
+-- host: a shot that hit a body, by mode
+function shotHit(shooter, victim)
+    if GF.kind == KIND_BOMB then bombHit(shooter, victim)
+    elseif GF.kind == KIND_TEAM then teamHit(shooter, victim)
+    else applyHit(shooter, victim) end
+end
+-- test keys (host, "test" in gf_flags.txt). F6: Gunfight = I take a hit; Paint Bomb = it goes off now;
+-- Color War = I am painted over to the other colour. F5 (Paint Bomb): the holder passes to the nearest.
+function testSelf(p)
+    if GF.kind == KIND_BOMB then
+        local b = GF.bomb
+        if b and b.endMs then b.endMs = msNow() end
+    elseif GF.kind == KIND_TEAM then
+        local k = bodyKey(p)
+        local t = GF.hostTeams[k]
+        if t then GF.hostTeams[k] = 3 - t; teamSend(k, true); countSend() end
+    else applyHit(p, p) end
+end
+function testPass()
+    local b = GF.bomb
+    local h = b and b.h
+    if not valid(h) then return end
+    local l, best, bd = locOf(h), nil, nil
+    for _, c in ipairs(bombAlive()) do
+        local cl = addr(c) ~= addr(h) and locOf(c)
+        if cl and l and (not bd or d2(cl, l) < bd) then best, bd = c, d2(cl, l) end
+    end
+    if best then b.fromUntil = 0; bombHit(h, best) end
+end
+end
+
 
 -- ---------- hooks ----------
 local function unhook(name)
@@ -862,8 +1253,9 @@ hook(HUNTER .. ":SpawnShotEffect(Server)", function(ctx, endpoint, isHit)
     if not GF.cfg.enabled or GF.phase ~= FIGHT then return end
     local shooter = ctx:get()
     if not valid(shooter) or not isServer(shooter) or not isHit:get() then return end
+    if GF.kind == KIND_BOMB and not bombHolds(shooter) then return end      -- Paint Bomb: only the bomb fires
     local victim = findVictim(shooter, endpoint:get(), true)
-    if victim then applyHit(shooter, victim) end
+    if victim then shotHit(shooter, victim) end
 end)
 
 -- a hit the host counted: n hits on the player with key vk, shot by key sk
@@ -885,6 +1277,7 @@ local function onHitMsg(v)
     GF.hits[a] = n
     local killAt = math.ceil(GF.cfg.maxHp / GF.cfg.damage)          -- the killing hit paints the whole body
     local cd = colorOfPS(psByKey(sk))
+    if GF.kind == KIND_TEAM and GF.teams[sk] then cd = channel(TEAM_COLORS[GF.teams[sk]]) end
     for st = prev + 1, math.min(n, killAt) do paintStage(victim, nil, st >= killAt and 3 or st, v + st, cd) end
 end
 local function onWinMsg(v)
@@ -892,6 +1285,8 @@ local function onWinMsg(v)
     local name = key > 0 and nameOf(psByKey(key)) or "BOT"
     if kind == 1 then GF.winner = name .. "  LAST ALIVE"
     elseif kind == 2 then GF.winner = name .. "  " .. kills .. " KILLS"
+    elseif kind == 3 then GF.winner = (TEAM_NAMES[key] or "?") .. " TEAM  " .. kills .. " PLAYERS"
+    elseif kind == 4 then GF.winner = "DRAW  " .. kills .. " - " .. kills
     else GF.winner = "NO KILLS" end
 end
 
@@ -899,16 +1294,21 @@ hook(HUNTER .. ":SpawnShotEffect(Client)", function(ctx, endpoint, isHit, hitRot
     local sd = 1; pcall(function() sd = seed:get() end)
     if sd >= MAGIC and sd < MAGIC + 1000000 then          -- phase message from the host
         local p = (sd - MAGIC) // 100000
-        setPhaseLocal(p, (sd - MAGIC) % 100000)
+        local rest = (sd - MAGIC) % 100000
+        setPhaseLocal(p, rest % 10000, rest // 10000)
         return
     end
     if sd >= HITBASE and sd < HITBASE + 10000000 then onHitMsg(sd - HITBASE); return end
     if sd >= WINBASE and sd < WINBASE + 10000000 then onWinMsg(sd - WINBASE); return end
+    if sd >= BOMBBASE and sd < BOMBBASE + 10000000 then onBombMsg(sd - BOMBBASE); return end
+    if sd >= TEAMBASE and sd < TEAMBASE + 10000000 then onTeamMsg(sd - TEAMBASE); return end
+    if sd >= COUNTBASE and sd < COUNTBASE + 1000000 then onCountMsg(sd - COUNTBASE); return end
     local shooter = ctx:get()
     if not valid(shooter) then return end
     -- any shot by me cancels my dance
     pcall(function() local pc = localPC(); local p = pc and pc.Pawn; if valid(p) and addr(p) == addr(shooter) then GF.StopDance() end end)
     if GF.phase ~= FIGHT or not isHit:get() then return end
+    if GF.kind ~= KIND_GUN then return end        -- the other modes: no blood, the host's messages paint
     local victim, hp = findVictim(shooter, endpoint:get())
     if not (victim and hp) then return end
     spawnBlood(shooter, hp)                       -- blood where this machine saw the hit, at once
@@ -941,13 +1341,14 @@ local function updateVisibility(myPawn)
     if GF.phase == IDLE and not GF.visDirty then return end
     GF.visDirty = GF.phase ~= IDLE
     local me = valid(myPawn) and addr(myPawn) or nil
+    local mt = GF.kind == KIND_TEAM and GF.phase == FIGHT and GF.teams[myKey()] or nil
     for _, h in ipairs(GF.players()) do
         if valid(h) and (GF.amServer or hasPS(h)) then
             local mine = addr(h) == me
             local hide = GF.phase == HIDE and not mine
             local ok, cur = pcall(function() return h.bHidden end)
             if ok and cur ~= hide then pcall(function() h:SetActorHiddenInGame(hide) end) end
-            if not mine then setNameplates(h, GF.phase == IDLE) end
+            if not mine then setNameplates(h, GF.phase == IDLE or (mt ~= nil and teamOf(h) == mt)) end
         end
     end
 end
@@ -1024,6 +1425,9 @@ local function makeHud()
     local hpText = text("GF_HPText2", 66, 948)
     local hint = text("GF_Hint2", 60, 1028, 18)
     hint:SetText(FText("[E] DODGE POSE"))
+    local ver = text("GF_Ver", 12, 1056, 13)
+    pcall(function() ver:SetShadowOffset({X = 1, Y = 1}); ver:SetShadowColorAndOpacity({R = 0, G = 0, B = 0, A = 0.85}) end)
+    pcall(function() ver:SetColorAndOpacity({SpecifiedColor = {R = 0.85, G = 0.85, B = 0.85, A = 0.9}, ColorUseRule = 0}) end)
     local phase, ps = text("GF_Phase", 0, 215, 26)
     pcall(function() ps:SetAnchors({Minimum = {X = 0.5, Y = 0}, Maximum = {X = 0.5, Y = 0}}); ps:SetAlignment({X = 0.5, Y = 0}) end)
     local rows = {}
@@ -1035,7 +1439,7 @@ local function makeHud()
     end
     local score = rows[1]
     w:AddToViewport(50)
-    GF.hud = {w = w, bar = bar, hpText = hpText, hint = hint, phase = phase, score = score, rows = rows, rowColor = {}, last = {}, shown = true}
+    GF.hud = {w = w, bar = bar, hpText = hpText, hint = hint, ver = ver, phase = phase, score = score, rows = rows, rowColor = {}, last = {}, shown = true}
 end
 
 local function setText(key, tb, s)
@@ -1052,43 +1456,91 @@ end
 function GF.CycleHide() if GF.phase == IDLE then GF.cfg.hideSec = cycle(HIDE_CHOICES, GF.cfg.hideSec) end end
 function GF.CycleFight() if GF.phase == IDLE then GF.cfg.fightSec = cycle(FIGHT_CHOICES, GF.cfg.fightSec) end end
 
+local ROW_COLORS = {
+    w = {R = 1, G = 1, B = 1, A = 1}, g = {R = 0.2, G = 1, B = 0.3, A = 1},
+    r = {R = 1, G = 0.3, B = 0.3, A = 1}, b = {R = 0.4, G = 0.65, B = 1, A = 1}, o = {R = 1, G = 0.6, B = 0.1, A = 1},
+}
+local function clockOf(ms) local sec = math.max(0, math.ceil(ms / 1000)); return string.format("%d:%02d", sec // 60, sec % 60) end
+
 local function updateHud(pawn, pc)
     local host = valid(pc) and isServer(pc) and valid(pawn) and pawn:GetClass():GetFName():ToString():find("cLeon_Character", 1, true) ~= nil
     local modeMsg = GF.modeMsgUntil and now() < GF.modeMsgUntil
     local on = not GF.flags.nohud and (GF.phase ~= IDLE or GF.modeOn or GF.updateMsg ~= nil or (host and modeMsg))
-    if on and not (GF.hud and valid(GF.hud.w)) then
+    -- the mod version (bottom left) shows in every room, so anybody can tell what they run
+    if valid(pawn) then GF.inRoom = pawn:GetClass():GetFName():ToString():find("cLeon", 1, true) ~= nil end
+    local show = not GF.flags.nohud and (on or GF.inRoom == true)
+    if show and not (GF.hud and valid(GF.hud.w)) then
         local ok, e = pcall(makeHud); if not ok then log("hud error " .. tostring(e)); return end
     end
     local h = GF.hud
     if not (h and valid(h.w)) then return end
-    if h.shown ~= on then pcall(function() h.w:SetVisibility(on and 4 or 1) end); h.shown = on end
-    if not on then return end
+    if h.shown ~= show then pcall(function() h.w:SetVisibility(show and 4 or 1) end); h.shown = show end
+    if not show then return end
+    local vt = "MOD v" .. GF.version
+    if GF.updateReady then vt = vt .. "  -  v" .. GF.updateReady .. " READY, RESTART THE GAME" end
+    if h.ver then setText("ver", h.ver, vt) end
+    local kind = GF.kind or KIND_GUN
+    local t = msNow()
     local armed = isHunter(pawn) and GF.phase ~= IDLE
-    if h.armed ~= armed then
-        h.armed = armed
-        pcall(function() h.bar:SetVisibility(armed and 4 or 1) end)
-        pcall(function() h.hpText:SetVisibility(armed and 4 or 1) end)
-        pcall(function() h.hint:SetVisibility(armed and 4 or 1) end)
+    local holder = kind == KIND_BOMB and bombHolds(pawn)
+    -- the bar: health (Gunfight, Color War) or the bomb's fuse while I hold it
+    local barOn = holder or (armed and kind ~= KIND_BOMB)
+    if h.barOn ~= barOn then
+        h.barOn = barOn
+        pcall(function() h.bar:SetVisibility(barOn and 4 or 1) end)
+        pcall(function() h.hpText:SetVisibility(barOn and 4 or 1) end)
     end
-    local hp = isHunter(pawn) and math.max(0, GF.cfg.maxHp - GF.cfg.damage * (GF.hits[addr(pawn)] or 0)) or 0
-    if h.last.hp ~= hp then h.last.hp = hp; pcall(function() h.bar:SetPercent(hp / GF.cfg.maxHp) end) end
-    setText("hpText", h.hpText, "HP " .. hp)
+    if h.armed ~= armed then h.armed = armed; pcall(function() h.hint:SetVisibility(armed and 4 or 1) end) end
+    if h.barBomb ~= holder then
+        h.barBomb = holder
+        local c = holder and {R = 1.0, G = 0.45, B = 0.0, A = 1.0} or {R = 0.9, G = 0.1, B = 0.1, A = 1.0}
+        pcall(function() h.bar:SetFillColorAndOpacity(c) end)
+    end
+    if holder then
+        local left = math.max(0, (GF.bombEnd or t) - t)
+        local pct = math.min(1, left / math.max(1000, (GF.bombTotal or 250) * 100))
+        local q = -math.floor(pct * 100) - 1
+        if h.last.hp ~= q then h.last.hp = q; pcall(function() h.bar:SetPercent(pct) end) end
+        setText("hpText", h.hpText, "BOMB " .. clockOf(left))
+    else
+        local hp = isHunter(pawn) and math.max(0, GF.cfg.maxHp - GF.cfg.damage * (GF.hits[addr(pawn)] or 0)) or 0
+        if h.last.hp ~= hp then h.last.hp = hp; pcall(function() h.bar:SetPercent(hp / GF.cfg.maxHp) end) end
+        setText("hpText", h.hpText, "HP " .. hp)
+    end
+    local mt = GF.teams[myKey()]
     local left = math.max(0, GF.phaseEnd - now())
     local clock = string.format("  %d:%02d", left // 60, left % 60)
     local phaseText = ""
-    if GF.phase == HIDE then phaseText = "HIDE" .. clock .. "  -  RUN, HIDE, PAINT YOURSELF (F)"
-    elseif GF.phase == FIGHT and isSpectator(pawn) then phaseText = "FIGHT" .. clock .. "  -  YOU ARE OUT, CLICK = NEXT PLAYER"
-    elseif GF.phase == FIGHT then phaseText = "FIGHT" .. clock .. "  -  SHOOT!"
+    if GF.phase == HIDE then
+        if kind == KIND_BOMB then phaseText = "HIDE" .. clock .. "  -  HIDE NOW, A BOMB COMES NEXT"
+        elseif kind == KIND_TEAM then phaseText = "HIDE" .. clock .. "  -  " .. (mt and ("YOU ARE " .. TEAM_NAMES[mt]) or "TEAMS...") .. "  -  PAINT YOURSELF (F)"
+        else phaseText = "HIDE" .. clock .. "  -  RUN, HIDE, PAINT YOURSELF (F)" end
+    elseif GF.phase == FIGHT then
+        local out = isSpectator(pawn)
+        if kind == KIND_BOMB then
+            local b
+            if GF.boom and t < GF.boom.untilMs then b = "BOOM!  " .. GF.boom.name .. " IS OUT"
+            elseif GF.bombState == 1 and holder then b = "YOU HAVE THE BOMB  " .. clockOf((GF.bombEnd or t) - t) .. "  -  SHOOT SOMEONE!"
+            elseif GF.bombState == 1 then b = "BOMB: " .. (GF.bombKey > 0 and nameOf(psByKey(GF.bombKey)) or "BOT") .. "  " .. clockOf((GF.bombEnd or t) - t) .. "  -  RUN!"
+            else b = "NEXT BOMB IN " .. clockOf((GF.bombNext or t) - t) end
+            phaseText = out and ("YOU ARE OUT  -  " .. b) or b
+        elseif kind == KIND_TEAM then
+            local c = GF.teamCount or {0, 0}
+            if GF.teamFlash and t < GF.teamFlash and mt then phaseText = "PAINTED OVER!  YOU ARE " .. TEAM_NAMES[mt] .. " NOW"
+            else phaseText = "FIGHT" .. clock .. "  -  " .. (mt and ("YOU: " .. TEAM_NAMES[mt] .. "  -  ") or "") .. "RED " .. c[1] .. "  vs  BLUE " .. c[2] end
+        elseif out then phaseText = "FIGHT" .. clock .. "  -  YOU ARE OUT, CLICK = NEXT PLAYER"
+        else phaseText = "FIGHT" .. clock .. "  -  SHOOT!" end
     elseif GF.phase == ENDP then phaseText = "WINNER: " .. (GF.winner or "?")
     elseif GF.updateMsg then
         phaseText = GF.updateMsg
     elseif GF.modeOn then
-        phaseText = "GAME MODE: GUNFIGHT"
+        phaseText = "GAME MODE: " .. (KIND_NAMES[kind] or "GUNFIGHT") .. (host and "   (F4 = NEXT MODE)" or "")
     elseif host and modeMsg then
         phaseText = "GAME MODE: NORMAL"
     end
     setText("phase", h.phase, phaseText)
-    -- scoreboard: everybody, most kills first, me in green
+    -- scoreboard: Gunfight / Paint Bomb = kills, me in green, the bomb holder in orange;
+    -- Color War = the two colours with their players
     local lines = {}
     if GF.phase ~= IDLE then
         local myName; pcall(function() myName = nameOf(pc.PlayerState) end)
@@ -1098,26 +1550,39 @@ local function updateHud(pawn, pc)
             gameState().PlayerArray:ForEach(function(_, e)
                 local ok, ps = pcall(function() return e:get() end)
                 local n = ok and valid(ps) and nameOf(ps) or nil
-                if n and not seen[n] then seen[n] = true; list[#list + 1] = {n = n, k = GF.kills[n] or 0} end
+                if n and not seen[n] then seen[n] = true; list[#list + 1] = {n = n, k = GF.kills[n] or 0, key = keyOf(ps)} end
             end)
         end)
-        for n, k in pairs(GF.kills) do if not seen[n] then seen[n] = true; list[#list + 1] = {n = n, k = k} end end
+        for n, k in pairs(GF.kills) do if not seen[n] then seen[n] = true; list[#list + 1] = {n = n, k = k, key = 0} end end
         table.sort(list, function(x, y) if x.k ~= y.k then return x.k > y.k end return x.n < y.n end)
-        lines[1] = {t = "KILLS", me = false}
-        for i, e in ipairs(list) do
-            if i > 12 then break end
-            local me = e.n == myName
-            lines[#lines + 1] = {t = e.n .. (me and " (you)" or "") .. "   " .. e.k, me = me}
+        if kind == KIND_TEAM then
+            local c = GF.teamCount or {0, 0}
+            for tm = 1, 2 do
+                local col = tm == 1 and "r" or "b"
+                if #lines < 13 then lines[#lines + 1] = {t = TEAM_NAMES[tm] .. "  " .. c[tm], c = col} end
+                for _, e in ipairs(list) do
+                    if GF.teams[e.key] == tm and #lines < 13 then
+                        lines[#lines + 1] = {t = e.n .. (e.n == myName and " (you)" or "") .. "   " .. e.k, c = col}
+                    end
+                end
+            end
+        else
+            lines[1] = {t = "KILLS", c = "w"}
+            for i, e in ipairs(list) do
+                if i > 12 then break end
+                local me = e.n == myName
+                local bomb = kind == KIND_BOMB and GF.phase == FIGHT and GF.bombState == 1 and e.key > 0 and e.key == GF.bombKey
+                lines[#lines + 1] = {t = e.n .. (me and " (you)" or "") .. "   " .. e.k .. (bomb and "   BOMB" or ""), c = bomb and "o" or (me and "g" or "w")}
+            end
         end
     end
     for i, row in ipairs(h.rows) do
         local l = lines[i]
         setText("row" .. i, row, l and l.t or "")
-        local green = l and l.me or false
-        if h.rowColor[i] ~= green then
-            h.rowColor[i] = green
-            local c = green and {R = 0.2, G = 1, B = 0.3, A = 1} or {R = 1, G = 1, B = 1, A = 1}
-            pcall(function() row:SetColorAndOpacity({SpecifiedColor = c, ColorUseRule = 0}) end)
+        local c = l and l.c or "w"
+        if h.rowColor[i] ~= c then
+            h.rowColor[i] = c
+            pcall(function() row:SetColorAndOpacity({SpecifiedColor = ROW_COLORS[c], ColorUseRule = 0}) end)
         end
     end
 end
@@ -1196,7 +1661,10 @@ function GF.Pose()
         pcall(function()
             if valid(pawn) then
                 stopMontage(pawn, m)
-                if GF.phase ~= HIDE then setGunVisible(pawn, true); setAmmo(pawn, true); gunPose(pawn) end
+                if GF.phase ~= HIDE then
+                    if canShootNow(pawn) then setGunVisible(pawn, true); setAmmo(pawn, true) end
+                    gunPose(pawn)
+                end
                 -- back to first person (still this player's body, still fighting)
                 local pc2 = localPC(); local now = pc2 and pc2.Pawn
                 if wasFps and GF.phase == FIGHT and valid(now) and addr(now) == addr(pawn) then setView(pawn, "FPS") end
@@ -1546,6 +2014,7 @@ function GF.StartRound(match)
     GF.maxAlive = 0
     pcall(function() GF.clearOut() end)              -- defined further down
     GF.hp = {}; GF.track = {}; GF.lowSince = nil
+    GF.bomb = nil
     boardTimes(match)
     if not GF.matchRound then bodyAll(true)          -- lobby round: spread out; match: the game placed everybody
     else                                              -- except its hunter, still in the lobby: on the map now
@@ -1560,8 +2029,9 @@ function GF.StartRound(match)
         end
     end
     GF.cfg.enabled = true
+    if GF.kind == KIND_TEAM then teamAssign() end
     broadcastPhase(HIDE, GF.cfg.hideSec)
-    log("round " .. r .. (match and " (match)" or " (lobby)") .. " start, hide " .. GF.cfg.hideSec .. " fight " .. GF.cfg.fightSec)
+    log("round " .. r .. (match and " (match)" or " (lobby)") .. " " .. (KIND_NAMES[GF.kind] or "?") .. " start, hide " .. GF.cfg.hideSec .. " fight " .. GF.cfg.fightSec)
     GF.held = nil
 end
 
@@ -1570,6 +2040,7 @@ local function advanceRound()
     if GF.sending then return end                     -- a phase message is on its way
     if GF.phase == HIDE and now() >= GF.phaseEnd then
         GF.ArmAll()
+        GF.bomb = GF.kind == KIND_BOMB and {nextMs = msNow() + 4000} or nil     -- the first bomb a moment after the guns
         broadcastPhase(FIGHT, GF.cfg.fightSec)
     elseif GF.phase == FIGHT and now() >= GF.phaseEnd then GF.EndRound() end
 end
@@ -1580,6 +2051,7 @@ function GF.EndRound()
     broadcastPhase(ENDP, endSec)
     GF.cfg.enabled = false
     GF.held = nil
+    GF.bomb = nil
     -- match: let the game's clock run out so the game finishes its own way (results, back to the lobby)
     if GF.matchRound then
         local gm, gs = gameMode(), gameState()
@@ -1650,10 +2122,12 @@ function GF.DisarmAll()
     GF.DropAnchor()
 end
 
-function GF.SetMode(on)
+function GF.SetMode(on, kind)
     local pc = localPC()
     if not (valid(pc) and isServer(pc)) then return end
-    if (on and true or false) == (GF.modeOn and true or false) then return end
+    kind = kind or GF.kind or KIND_GUN
+    local was = GF.modeOn and true or false
+    if (on and true or false) == was and (not on or kind == GF.kind) then return end
     GF.modeMsgUntil = now() + 4
     if not on then
         GF.round = (GF.round or 0) + 1          -- cancels pending round timers
@@ -1664,11 +2138,16 @@ function GF.SetMode(on)
         saveMode(false)
         log("mod OFF")
     else
+        -- another mod mode while a round of the old one runs: that round is over first
+        if was and (GF.phase == HIDE or GF.phase == FIGHT) then GF.EndRound() end
+        GF.kind = kind
         GF.modeOn = true
-        broadcastPhase(IDLE, 0)
-        later(4000, function() if GF.phase == IDLE then GF.DropAnchor() end end)
-        saveMode(true)
-        log("mod ON")
+        if GF.phase == IDLE then
+            broadcastPhase(IDLE, 0)                  -- every machine shows the new mode
+            later(4000, function() if GF.phase == IDLE then GF.DropAnchor() end end)
+        end
+        saveMode(true, kind)
+        log("mod ON: " .. (KIND_NAMES[kind] or "?"))
     end
 end
 
@@ -1676,6 +2155,10 @@ end
 -- The game only knows modes 0-4, so underneath it stays Basic (1); the board shows Gunfight while
 -- the mod is on. Picking any other mode turns the mod off (normal game).
 local GUN_IDX = 5
+-- ONE entry only, named after the mod's mode (GF.kind) when the board opens: appending 3 entries
+-- (Gunfight, Paint Bomb, Color War) crashed the game ~1 s after the board opened (v14 test, no dump).
+-- The host switches the mod's mode with F4 in the lobby.
+local MODE_NAMES = {"Gunfight", "Paint Bomb", "Color War"}
 local MODE_FN = "BndEvt__WBP_cLeonGameSettings_WBP_NavOptionBox_GameMode_K2Node_ComponentBoundEvent_5_OnValueChangedEvent__DelegateSignature"
 -- the open settings panel and its Game Mode box. Every opening builds a new panel; old ones stay
 -- around hidden, so only the one in the viewport counts.
@@ -1686,9 +2169,9 @@ local function modeBox()
     end
     return nil
 end
--- show "Gunfight" with Basic's rows: run the game's own mode handler on Basic (rows + real mode
--- Basic), then put the box on Gunfight without firing an event
-local function showGunfight(w, b, runBasic)
+-- show the mod's mode with Basic's rows: run the game's own mode handler on Basic (rows + real mode
+-- Basic), then put the box on the mod's entry without firing an event
+local function showMode(w, b, runBasic)
     if runBasic then
         b.OptionIndex = 1
         w[MODE_FN](w)
@@ -1710,15 +2193,15 @@ local function boardTick(host)
     if GF.panelWait > 0 then GF.panelWait = GF.panelWait - 1; return end   -- ~1 s (300 ms ticks)
     local n = #b.StringOptions
     if n == GUN_IDX then
-        b.StringOptions[n + 1] = FText("Gunfight")
+        b.StringOptions[n + 1] = FText(MODE_NAMES[(GF.kind or 0) + 1] or "Gunfight")
     elseif n < GUN_IDX then return end
     local idx = b.OptionIndex
     if GF.panelIdx == nil then
-        if GF.modeOn then showGunfight(w, b, host) end
+        if GF.modeOn then showMode(w, b, host) end
         GF.panelIdx = b.OptionIndex
     elseif idx ~= GF.panelIdx then
         if host then
-            if idx == GUN_IDX then GF.SetMode(true); showGunfight(w, b, true)
+            if idx == GUN_IDX then GF.SetMode(true, GF.kind); showMode(w, b, true)
             else GF.SetMode(false) end                                   -- the game already applied it
         end
         GF.panelIdx = b.OptionIndex
@@ -1797,6 +2280,8 @@ function GF.Tick()
         GF.dead = {}; GF.corpses = {}; GF.hp = {}; GF.held = nil; GF.matchPending = nil; GF.wheel = nil
         GF.lowSince = nil; GF.maxAlive = 0; GF.track = {}; GF.armFail = {}; GF.ptCache = nil; GF.nextAnchor = nil
         GF.modeOn = false; GF.hostDecided = nil; GF.lastMain = nil; GF.panel = nil; GF.fightText = nil
+        GF.bomb = nil; GF.bombState = 0; GF.bombKey = 0; GF.teams = {}; GF.hostTeams = {}; GF.botTeam = {}
+        GF.teamMarked = {}; GF.teamCount = nil; GF.gunVis = {}
         return
     end
     GF.settle = (GF.settle or 0) + 1
@@ -1818,7 +2303,7 @@ function GF.Tick()
     -- the host (owns the server) starts with the remembered board choice
     if GF.hostDecided == nil and valid(pc) and isServer(pc) and valid(pawn)
         and pawn:GetClass():GetFName():ToString():find("cLeon_Character", 1, true) then
-        GF.hostDecided = true; GF.modeOn = savedModeOn()
+        GF.hostDecided = true; GF.modeOn, GF.kind = savedMode()
     end
     if isGunBody(pawn) and GF.lastPawn ~= addr(pawn) then
         GF.lastPawn = addr(pawn)
@@ -1839,17 +2324,19 @@ function GF.Tick()
         if GF.viewUntil and msNow() < GF.viewUntil and not (GF.dance and GF.dance.view) then
             if GF.phase == HIDE or GF.cfg.forceTps then setView(pawn, "TPS") elseif GF.phase == FIGHT then setView(pawn, "FPS") end
         end
-        if GF.phase == HIDE then setGunVisible(pawn, false); setAmmo(pawn, false)
+        if not canShootNow(pawn) then setGunVisible(pawn, false); setAmmo(pawn, false)
         elseif not GF.posing and (GF.gunHidden[addr(pawn)] or GF.ammoSaved[addr(pawn)] ~= nil) then setGunVisible(pawn, true); setAmmo(pawn, true) end
     end
-    -- host: nobody fires during the hide phase
-    if GF.phase == HIDE and GF.amServer then
+    -- host: nobody fires during the hide phase (Paint Bomb: nobody but the bomb holder)
+    if GF.amServer and (GF.phase ~= IDLE or next(GF.ammoSaved)) then
         local myA = pawn and addr(pawn)
-        for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do if valid(h) and addr(h) ~= myA and not GF.relays[addr(h)] then setAmmo(h, false) end end
-    elseif GF.phase ~= HIDE and GF.amServer and next(GF.ammoSaved) then
         local posingA = GF.posing and valid(GF.posing.pawn) and addr(GF.posing.pawn)
         for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
-            if valid(h) and GF.ammoSaved[addr(h)] ~= nil and addr(h) ~= posingA then setAmmo(h, true) end
+            local a = valid(h) and addr(h)
+            if a and a ~= myA and not GF.relays[a] then
+                if not canShootNow(h) then setAmmo(h, false)
+                elseif GF.ammoSaved[a] ~= nil and a ~= posingA then setAmmo(h, true) end
+            end
         end
     end
     local alive = {}
@@ -1878,6 +2365,20 @@ function GF.Tick()
     end
     for a in pairs(GF.hits) do if not alive[a] then GF.hits[a] = nil end end
     for a in pairs(GF.track) do if not alive[a] then GF.track[a] = nil end end
+    -- Paint Bomb: only the holder's gun shows (every machine, the other bodies; mine is above)
+    if GF.kind == KIND_BOMB or next(GF.gunVis) then
+        local myA = pawn and addr(pawn)
+        for _, c in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
+            local a = valid(c) and addr(c)
+            if a and a ~= myA and not GF.relays[a] then
+                local show = not (GF.kind == KIND_BOMB and GF.phase == FIGHT) or bombHolds(c)
+                if show then
+                    if GF.gunVis[a] == false then setGunVisible(c, true); GF.gunVis[a] = nil end
+                elseif GF.gunVis[a] ~= false then setGunVisible(c, false); GF.gunVis[a] = false end
+            end
+        end
+        for a in pairs(GF.gunVis) do if not alive[a] then GF.gunVis[a] = nil end end
+    end
     updateVisibility(pawn)
     if GF.phase == FIGHT or GF.phase == ENDP then linkHusks() elseif GF.phase == IDLE and next(GF.linked) then GF.linked = {} end
     updateHud(pawn, pc)
@@ -1885,7 +2386,7 @@ function GF.Tick()
     GF.crumbTick = (GF.crumbTick or 0) + 1
     if GF.phase ~= IDLE and GF.crumbTick % 10 == 0 and GF.amServer then recordCrumbs() end
     -- host: the fight is over when one is left standing (counted once two or more were in it)
-    if GF.cfg.enabled and GF.phase == FIGHT and not GF.sending and GF.amServer then
+    if GF.cfg.enabled and GF.phase == FIGHT and not GF.sending and GF.amServer and GF.kind ~= KIND_TEAM then
         -- in = any player with a body that is not out (one still being armed counts too)
         local n = 0
         for _, c in ipairs(FindAllOf("PlayerController") or {}) do
@@ -1904,6 +2405,32 @@ function GF.Tick()
             end
         else GF.lowSince = nil end
     end
+    -- host, Color War: over when one colour has everybody (nobody is ever out)
+    if GF.cfg.enabled and GF.phase == FIGHT and not GF.sending and GF.amServer and GF.kind == KIND_TEAM then
+        local c = teamCounts()
+        if c[1] + c[2] >= 2 and (c[1] == 0 or c[2] == 0) then
+            GF.lowSince = GF.lowSince or msNow()
+            if msNow() - GF.lowSince >= 1000 then
+                GF.lowSince = nil
+                log("one colour has everybody: fight over")
+                GF.EndRound()
+            end
+        else GF.lowSince = nil end
+    end
+    -- host: the bomb and the teams
+    if GF.cfg.enabled and GF.amServer and not GF.sending then
+        if GF.kind == KIND_BOMB and GF.phase == FIGHT then
+            local ok, e = pcall(bombTick); if not ok then log("bomb " .. tostring(e)) end
+        elseif GF.kind == KIND_TEAM and (GF.phase == HIDE or GF.phase == FIGHT) then
+            local ok, e = pcall(teamTick); if not ok then log("team " .. tostring(e)) end
+        end
+    end
+    -- every machine: my teammates in my colour; the last 5 seconds of a bomb tick
+    if GF.kind == KIND_TEAM and GF.phase == FIGHT then pcall(teamMarks, pawn) end
+    if GF.kind == KIND_BOMB and GF.phase == FIGHT and GF.bombState == 1 then
+        local sec = math.ceil(((GF.bombEnd or 0) - msNow()) / 1000)
+        if sec >= 1 and sec <= 5 and GF.beepAt ~= sec then GF.beepAt = sec; beep(1 + (5 - sec) * 0.12) end
+    else GF.beepAt = nil end
     -- every machine: out and watching → follow somebody still in the fight, not the own dead body
     if isSpectator(pawn) and GF.phase == FIGHT and msNow() >= (GF.specCheck or 0) then
         GF.specCheck = msNow() + 700
@@ -1965,23 +2492,29 @@ if not GF.keysV3 and not GF.flags.nokeys then
     bind(Key.F7, function() GF.Toggle() end)
     bind(Key.F8, function() if GF.modeOn and amHost() then GF.ArmAll() end end)
     bind(Key.F9, function() GF.AddBots(2) end)
+    -- F4 (host, mod on, no round running): next mod mode, Gunfight -> Paint Bomb -> Color War
+    bind(Key.F4, function()
+        if not GF.modeOn or not amHost() or GF.phase ~= IDLE then return end
+        GF.SetMode(true, ((GF.kind or 0) + 1) % 3)
+    end)
     -- test only (word "test" in gf_flags.txt): F6 = the host dies, to check the respawn
     if GF.flags.test then
         -- F6 = the host takes a hit (two kill), through the real hit path; F5 = the host hits the nearest bot
         bind(Key.F6, function()
             local pc = localPC(); local p = pc and pc.Pawn
-            if isGunBody(p) and isServer(p) and GF.phase == FIGHT and not GF.dead[addr(p)] then applyHit(p, p) end
+            if isGunBody(p) and isServer(p) and GF.phase == FIGHT and not GF.dead[addr(p)] then testSelf(p) end
         end)
         bind(Key.F5, function()
             local pc = localPC(); local p = pc and pc.Pawn
             if not (isGunBody(p) and isServer(p) and GF.phase == FIGHT) then return end
+            if GF.kind == KIND_BOMB then testPass(); return end
             local l, best, bd = locOf(p), nil, nil
             for _, bt in ipairs(GF.bots) do
                 local b = bt.pawn
                 local bl = valid(b) and not GF.dead[addr(b)] and locOf(b)
                 if bl and l and (not bd or d2(bl, l) < bd) then best, bd = b, d2(bl, l) end
             end
-            if best then applyHit(p, best) end
+            if best then shotHit(p, best) end
         end)
     end
     bind(Key.E, function() GF.Pose() end)
@@ -2036,8 +2569,8 @@ function GF.checkUpdate()
     local st = f:read("*l") or ""; f:close()
     GF.updateWatch = nil
     log("update: " .. st)
-    if st:find("^updated") then GF.updateMsg = "GUNFIGHT MOD UPDATED - RESTART THE GAME"
+    if st:find("^updated") then GF.updateMsg = "GUNFIGHT MOD UPDATED - RESTART THE GAME"; GF.updateReady = tonumber(st:match("%d+"))
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v13 (stability: hits/winner from the host on every screen, no hits on hidden bodies, host runs the round while out, skip vote closed in the fight; shot dead = out, watch the others; last one standing wins; hunter to the map sooner, game clock replicated; no shooting during E; E pose 1 s, camera behind; gun body = hiding size, respawn fix, hunter hides too, clock fix, R hide only, held pose)")
+log("loaded v14 (two new modes on the board: Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
