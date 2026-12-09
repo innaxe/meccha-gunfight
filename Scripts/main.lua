@@ -56,6 +56,7 @@ local COUNTBASE = 970000000   -- Color War: + red * 1000 + blue
 -- the mod's modes (board entries 5, 6, 7). The phase message carries it, so every machine knows.
 local KIND_GUN, KIND_BOMB, KIND_TEAM = 0, 1, 2
 local KIND_NAMES = {[0] = "GUNFIGHT", [1] = "PAINT BOMB", [2] = "COLOR WAR"}
+KIND_NAMES[3] = "PAINT RUSH"; GF.KIND_PAINT = 3      -- v20 Paint Rush
 if GF.kind == nil then GF.kind = KIND_GUN end
 local TEAM_COLORS = {{R = 1.00, G = 0.05, B = 0.05}, {R = 0.05, G = 0.35, B = 1.00}}
 local TEAM_NAMES = {"RED", "BLUE"}
@@ -101,13 +102,13 @@ local function savedMode()
         local f = io.open(GF.dir .. "mode.txt", "r")
         if f then
             local w = (f:read("a") or ""):match("%a+") or ""; f:close()
-            if w == "on" then on = true elseif w == "bomb" then on, kind = true, KIND_BOMB elseif w == "team" then on, kind = true, KIND_TEAM end
+            if w == "on" then on = true elseif w == "bomb" then on, kind = true, KIND_BOMB elseif w == "team" then on, kind = true, KIND_TEAM elseif w == "paint" then on, kind = true, GF.KIND_PAINT end
         end
     end)
     return on, kind
 end
 local function saveMode(on, kind)
-    local w = (not on and "off") or (kind == KIND_BOMB and "bomb") or (kind == KIND_TEAM and "team") or "on"
+    local w = (not on and "off") or (kind == KIND_BOMB and "bomb") or (kind == KIND_TEAM and "team") or (kind == GF.KIND_PAINT and "paint") or "on"
     pcall(function() local f = io.open(GF.dir .. "mode.txt", "w"); if f then f:write(w); f:close() end end)
 end
 
@@ -692,6 +693,7 @@ local function setPhaseLocal(p, secs, kind)
         GF.teams = {}; GF.teamCount = nil; GF.teamMarked = {}; GF.teamFlash = nil
         GF.bombState = 0; GF.bombKey = 0; GF.boom = nil
     end
+    if GF.prPhase then pcall(GF.prPhase, p) end
     if p == FIGHT then GF.fightAt = msNow() end
     GF.matchClock = false
     pcall(function() GF.matchClock = p ~= IDLE and gameState().MainGamePhase ~= 0 end)
@@ -736,6 +738,10 @@ local function setPhaseLocal(p, secs, kind)
             for nm, k in pairs(GF.kills) do if k > bestN then best, bestN = nm, k end end
             GF.winner = best and (best .. "  " .. bestN .. " KILLS") or "NO KILLS"
             if best then kind, kills, key = 2, math.min(bestN, 999), keyOfName(best) end
+        end
+        if GF.kind == GF.KIND_PAINT and GF.prWinner then
+            local ok, wk, wv, wt = pcall(GF.prWinner)
+            if ok and wk then kind, kills, key = wk, wv, wt end
         end
         GF.winSeed = WINBASE + kind * 1000000 + kills * 1000 + key
         log("round over, winner " .. GF.winner)
@@ -1257,6 +1263,7 @@ end
 
 -- host: a shot that hit a body, by mode
 function shotHit(shooter, victim)
+    if GF.kind == GF.KIND_PAINT then return end                -- Paint Rush: nobody is hurt
     if GF.kind == KIND_BOMB then bombHit(shooter, victim)
     elseif GF.kind == KIND_TEAM then teamHit(shooter, victim)
     else applyHit(shooter, victim) end
@@ -1264,6 +1271,7 @@ end
 -- test keys (host, "test" in gf_flags.txt). F6: Gunfight = I take a hit; Paint Bomb = it goes off now;
 -- Color War = I am painted over to the other colour. F5 (Paint Bomb): the holder passes to the nearest.
 function testSelf(p)
+    if GF.kind == GF.KIND_PAINT then if GF.prTestShot then pcall(GF.prTestShot, p) end return end
     if GF.kind == KIND_BOMB then
         local b = GF.bomb
         if b and b.endMs then b.endMs = msNow() end
@@ -1324,10 +1332,11 @@ local function retryHooks()
 end
 GF.retryHooks = retryHooks
 
-hook(HUNTER .. ":SpawnShotEffect(Server)", function(ctx, endpoint, isHit)
+hook(HUNTER .. ":SpawnShotEffect(Server)", function(ctx, endpoint, isHit, hitRot)
     if not GF.cfg.enabled or GF.phase ~= FIGHT then return end
     local shooter = ctx:get()
     if not valid(shooter) or not isServer(shooter) or not isHit:get() then return end
+    if GF.kind == GF.KIND_PAINT then if GF.prServerShot then pcall(GF.prServerShot, shooter, endpoint:get(), hitRot) end return end
     if GF.kind == KIND_BOMB and not bombHolds(shooter) then return end      -- Paint Bomb: only the bomb fires
     local victim = findVictim(shooter, endpoint:get(), true)
     if victim then shotHit(shooter, victim) end
@@ -1362,6 +1371,7 @@ local function onWinMsg(v)
     elseif kind == 2 then GF.winner = name .. "  " .. kills .. " KILLS"
     elseif kind == 3 then GF.winner = (TEAM_NAMES[key] or "?") .. " TEAM  " .. kills .. " PLAYERS"
     elseif kind == 4 then GF.winner = "DRAW  " .. kills .. " - " .. kills
+    elseif (kind == 5 or kind == 6) and GF.prWinText then GF.winner = GF.prWinText(kind, kills, key)
     else GF.winner = "NO KILLS" end
 end
 
@@ -1378,11 +1388,13 @@ hook(HUNTER .. ":SpawnShotEffect(Client)", function(ctx, endpoint, isHit, hitRot
     if sd >= BOMBBASE and sd < BOMBBASE + 10000000 then onBombMsg(sd - BOMBBASE); return end
     if sd >= TEAMBASE and sd < TEAMBASE + 10000000 then onTeamMsg(sd - TEAMBASE); return end
     if sd >= COUNTBASE and sd < COUNTBASE + 1000000 then onCountMsg(sd - COUNTBASE); return end
+    if sd >= 980000000 and sd < 1000000000 then if GF.prMsg then pcall(GF.prMsg, sd) end return end   -- Paint Rush
     local shooter = ctx:get()
     if not valid(shooter) then return end
     -- any shot by me cancels my dance
     pcall(function() local pc = localPC(); local p = pc and pc.Pawn; if valid(p) and addr(p) == addr(shooter) then GF.StopDance() end end)
     if GF.phase ~= FIGHT or not isHit:get() then return end
+    if GF.kind == GF.KIND_PAINT then if GF.prShot then pcall(GF.prShot, shooter, endpoint:get(), hitRot, sd) end return end
     if GF.kind ~= KIND_GUN then return end        -- the other modes: no blood, the host's messages paint
     local victim, hp = findVictim(shooter, endpoint:get())
     if not (victim and hp) then return end
@@ -1416,7 +1428,7 @@ local function updateVisibility(myPawn)
     if GF.phase == IDLE and not GF.visDirty then return end
     GF.visDirty = GF.phase ~= IDLE
     local me = valid(myPawn) and addr(myPawn) or nil
-    local mt = GF.kind == KIND_TEAM and GF.phase == FIGHT and GF.teams[myKey()] or nil
+    local mt = (GF.kind == KIND_TEAM or GF.kind == GF.KIND_PAINT) and GF.phase == FIGHT and GF.teams[myKey()] or nil
     for _, h in ipairs(GF.players()) do
         if valid(h) and (GF.amServer or hasPS(h)) then
             local mine = addr(h) == me
@@ -1627,12 +1639,13 @@ local function updateHud(pawn, pc)
     elseif GF.updateMsg then
         phaseText = GF.updateMsg
     end
+    if GF.prHud then local ok, s = pcall(GF.prHud, h, pawn, pc); if ok and s then phaseText = s end end
     setText("phase", h.phase, phaseText)
     -- the game's mode name (bottom right) says the mod's mode while it is on; looked up again each
     -- time (a kept widget could outlive its screen), every 2 s
     if GF.inRoom and t >= (h.explainAt or 0) then
         h.explainAt = t + 2000
-        local want = GF.modeOn and ({[0] = "Gunfight", [1] = "Paint Bomb", [2] = "Color War"})[kind] or nil
+        local want = GF.modeOn and ({[0] = "Gunfight", [1] = "Paint Bomb", [2] = "Color War", [3] = "Paint Rush"})[kind] or nil
         if want or h.explainSet then
             for _, x in ipairs(FindAllOf("WBP_CompressTextBlock_C") or {}) do
                 if valid(x) and x:GetFName():ToString():find("GameModeExplain", 1, true) then
@@ -1689,6 +1702,7 @@ local function updateHud(pawn, pc)
             end
         end
     end
+    if GF.prLines then local ok, pl = pcall(GF.prLines, pc); if ok and pl then lines = pl end end
     for i, row in ipairs(h.rows) do
         local l = lines[i]
         setText("row" .. i, row, l and l.t or "")
@@ -2144,6 +2158,7 @@ function GF.StartRound(match)
     end
     GF.cfg.enabled = true
     if GF.kind == KIND_TEAM then teamAssign() end
+    if GF.kind == GF.KIND_PAINT and GF.prStart then local ok, e = pcall(GF.prStart); if not ok then log("paint rush start " .. tostring(e)) end end
     broadcastPhase(HIDE, GF.cfg.hideSec)
     log("round " .. r .. (match and " (match)" or " (lobby)") .. " " .. (KIND_NAMES[GF.kind] or "?") .. " start, hide " .. GF.cfg.hideSec .. " fight " .. GF.cfg.fightSec)
     GF.held = nil
@@ -2274,6 +2289,7 @@ local GUN_IDX = 5
 -- through the three in place (right past the entry = the next mode, left = the one before), then on
 -- to the game's own modes.
 local MODE_NAMES = {"Gunfight", "Paint Bomb", "Color War"}
+MODE_NAMES[4] = "Paint Rush"
 local function nameEntry(b, kind)
     if GF.entryKind == kind and GF.entryPanel == GF.panel then return end
     b.StringOptions[GUN_IDX + 1] = FText(MODE_NAMES[kind + 1] or "Gunfight")
@@ -2352,6 +2368,759 @@ local function boardTick(host)
     end
 end
 GF.boardTick = boardTick
+
+-- ---------- Paint Rush (v20) ----------
+-- Teams of two (random) race to paint the floor. A shot that lands leaves a splash in the shooter's
+-- team colour that stays until the round is over (the game's own splash has a random colour and is
+-- gone in ~3 s); another colour painted on top takes that floor over. The host keeps a grid of floor
+-- cells (who painted each one last) and sends every colour's share of the floor; the most floor at
+-- time up wins. Nobody is hurt: a shot that hits a player splashes them in the team colour.
+-- Every machine draws the splashes itself (a decal: the game's splash M_DeathDecal, coloured through its
+-- "Color" parameter on a material instance of its own, glossy; two drops along the shot on a floor),
+-- from the game's shot multicast, so the host only sends the teams and the scores. On the board for everybody since it
+-- passed in game (v20). No main-chunk locals here (that chunk is at Lua's 200): everything hangs off GF.pr
+-- and GF.pr*. Never keeps a UObject: a splash is kept as its object path and found again by name when
+-- a newer one covers it (only during the fight, while it surely lives). Splashes are never swept and
+-- never removed at a phase change: a decal touched after it was destroyed crashed the game (tested).
+-- Each one is spawned with a life span to the end of the round, and the engine removes it then.
+GF.prBuild = function()
+local P = GF.pr or {}
+GF.pr = P
+local cfg = GF.cfg
+local PR_DEFAULTS = {
+    prCell = 50,            -- score grid cell (cm)
+    prRadius = 120,         -- a splash paints the floor this far around the hit (cm; user: wider)
+    prDecalScale = 1.5,     -- decal half size / counted radius (the splash texture's solid middle is ~2/3 of its box)
+    prDepth = 25,           -- decal box half depth along the surface normal (cm); 150 smeared streaks down pillars
+    prDrops = 2,            -- small drops further along the shot (floors only, not counted)
+    prRough = 0.15,         -- splash roughness: low = wet, glossy ink
+    prEndPad = 34,          -- a splash lives to the end of the fight + this (the match end screen is 35 s)
+    prFloorNz = 0.6,        -- surfaces at least this level count as floor (walls get paint, no score)
+    prBand = 300,           -- storeys: floors this far apart in height are different cells
+    prSoloScale = 1.41,     -- a team of one paints twice the area (radius x sqrt 2)
+    prMaxDecals = 1500,     -- splashes kept per machine (painted-over ones go first; 400 cost ~1.5 ms a frame)
+    prSameIn = 0.45,        -- a splash of the same colour already showing this close (x r): no new layer
+    prCoverIn = 0.6,        -- another colour's splash this close (x r) over an older one: the older is covered
+    prSurveyStep = 200,     -- floor survey: one downward trace per this many cm
+    prSurveyMax = 6000,     -- at most this many columns (the step grows on big maps)
+    prSurveyPerTick = 100,  -- traces per 300 ms tick
+    prMargin = 2500,        -- survey area = the map's spawn points + this margin (cm)
+    prLayers = 2,           -- floors found per column (a floor under a floor)
+    prEstFill = 0.4,        -- no survey: floor = this share of that area
+    prCoolSec = 0.25,       -- fire interval in this mode, fight only (the game's is 1.5 s)
+    prGameCool = 1.5,       -- the game's own, put back outside the mode
+    prMat = "/Game/BluePrints/cLeon/M_DeathDecal.M_DeathDecal",
+    prMatAlt = "/Game/VFX/Portfolio/MasterMaterial/Paint/M_PaintExplotionDecal.M_PaintExplotionDecal",
+}
+for k, v in pairs(PR_DEFAULTS) do if cfg[k] == nil then cfg[k] = v end end
+local KP = GF.KIND_PAINT or 3
+local NAMES = {"RED", "BLUE", "YELLOW", "GREEN", "PINK"}
+local COLORS = {PALETTE[1], PALETTE[2], PALETTE[3], PALETTE[4], PALETTE[5]}
+-- scoreboard text: the same colours a little lighter (dark blue text is hard to read)
+local TEXT = {{R = 1, G = 0.35, B = 0.35, A = 1}, {R = 0.45, G = 0.7, B = 1, A = 1}, {R = 1, G = 0.9, B = 0.2, A = 1},
+    {R = 0.35, G = 1, B = 0.4, A = 1}, {R = 1, G = 0.45, B = 0.8, A = 1}}
+for i = 1, 5 do ROW_COLORS["pr" .. i] = TEXT[i] end
+-- messages on the anchor (every machine, the host too): team 980e6 + team*1e6 + player key;
+-- score 990e6 + team*1e5 + players*1e4 + tenths of a percent of the floor (0-1000)
+local TEAM_MSG, SCORE_MSG = 980000000, 990000000
+P.NAMES, P.COLORS, P.TEAM_MSG, P.SCORE_MSG = NAMES, COLORS, TEAM_MSG, SCORE_MSG
+
+local function pctText(t) t = math.max(0, math.floor(t or 0)); return string.format("%d.%d%%", t // 10, t % 10) end
+P.pctText = pctText
+
+local function fresh()
+    P.decals = {}; P.head = 1; P.live = 0; P.buckets = {}
+    P.pend = {}; P.score = {}; P.members = {}; P.marked = {}
+    P.cells = {}; P.cnt = {0, 0, 0, 0, 0}; P.sv = nil; P.total = nil; P.est = nil
+    P.spawnFails = 0; P.pathMiss = 0; P.noDecal = {}; P.loudSet = {}
+end
+P.fresh = fresh
+if not P.decals then fresh() end
+P.marked = P.marked or {}
+
+-- ----- players, teams (players only: bots stand still and never shoot, so they get no colour) -----
+local function bodyKeyOf(h) local ps; pcall(function() ps = h.PlayerState end); return keyOf(ps) end
+local function members()
+    local out = {}
+    pcall(function()
+        gameState().PlayerArray:ForEach(function(_, e)
+            local ok, ps = pcall(function() return e:get() end)
+            if ok and valid(ps) then
+                local k = keyOf(ps)
+                if k > 0 then out[#out + 1] = {key = k, name = nameOf(ps)} end
+            end
+        end)
+    end)
+    return out
+end
+P.membersOf = members
+-- players per colour: what every machine knows (GF.teams, from the host's messages), or the host's own
+local function counts(host)
+    local c, mx = {}, 0
+    for _, m in ipairs(members()) do
+        local t
+        if host then t = GF.hostTeams[m.key] else t = GF.teams[m.key] end
+        if t then c[t] = (c[t] or 0) + 1; if c[t] > mx then mx = c[t] end end
+    end
+    return c, mx
+end
+P.counts = counts
+-- a team of one (others have two) paints twice the area: the same answer on every machine
+local function radiusOf(team)
+    local c, mx = counts(false)
+    if (c[team] or 0) == 1 and mx >= 2 then return cfg.prRadius * cfg.prSoloScale end
+    return cfg.prRadius
+end
+P.radiusOf = radiusOf
+-- host: somebody without a colour (joined late): the smallest colour (ties: the one with less floor);
+-- every colour has two already and there are fewer than five: a new colour
+function P.assignOne(key)
+    local s = counts(true)
+    local nt = P.nTeams or 2
+    local pick, ps
+    for t = 1, nt do
+        local n = s[t] or 0
+        if not pick or n < ps or (n == ps and (P.cnt[t] or 0) < (P.cnt[pick] or 0)) then pick, ps = t, n end
+    end
+    if ps >= 2 and nt < 5 then nt = nt + 1; P.nTeams = nt; pick = nt end
+    GF.hostTeams[key] = pick
+    return pick
+end
+
+-- ----- geometry -----
+local function xyz(v)
+    local x, y, z
+    pcall(function() x, y, z = v.X, v.Y, v.Z end)
+    if type(x) == "number" and type(y) == "number" and type(z) == "number" then return x, y, z end
+end
+local function rotOf(param)
+    local v
+    if type(param) == "table" and param.Pitch ~= nil then v = param
+    elseif not pcall(function() v = param:get() end) or v == nil then v = param end
+    local p, y, r
+    pcall(function() p, y, r = v.Pitch, v.Yaw, v.Roll end)
+    return tonumber(p) or 0, tonumber(y) or 0, tonumber(r) or 0
+end
+-- the hit surface's normal: the game sends MakeRotFromZ(normal), so it is that rotation's Z axis
+-- (logged in game: floor (0, 86.4, -1.4), slope roll -57.5, wall roll -104.5)
+local function normalOf(param)
+    local p, y, r = rotOf(param)
+    p, y, r = math.rad(p), math.rad(y), math.rad(r)
+    local sp, cp, sy, cy, sr, cr = math.sin(p), math.cos(p), math.sin(y), math.cos(y), math.sin(r), math.cos(r)
+    return -(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp
+end
+P.normalOf = normalOf
+-- a decal projects along its X axis: point it into the surface, spun by the shot's seed (the same
+-- seed reaches every machine, so the splat lies the same way everywhere). Floor = Pitch -90.
+local function decalRot(nx, ny, nz, seed)
+    local dx, dy, dz = -nx, -ny, -nz
+    return {Pitch = math.deg(math.atan(dz, math.sqrt(dx * dx + dy * dy))), Yaw = math.deg(math.atan(dy, dx)), Roll = (math.floor(seed or 0) % 360)}
+end
+P.decalRot = decalRot
+local function bandOf(z) return math.max(-32, math.min(31, math.floor(z / cfg.prBand))) end
+
+-- ----- splashes (every machine) -----
+local function findObj(path) local o; pcall(function() o = StaticFindObject(path) end); return valid(o) and o or nil end
+local function loadObj(path)
+    local o = findObj(path)
+    if not o then pcall(function() LoadAsset((path:gsub("%.[^/]*$", ""))) end); o = findObj(path) end
+    return o
+end
+local function destroyComp(o)
+    if not pcall(function() o:K2_DestroyComponent(o) end) then pcall(function() o:SetVisibility(false, false) end) end
+end
+-- a splash we made, found again by its path (only during the fight: it lives to the end of the round);
+-- not found: left alone, its life span takes it
+local function destroyRec(rec)
+    if GF.phase ~= FIGHT then return false end
+    local o = rec.p and findObj(rec.p)
+    if o then destroyComp(o); return true end
+    P.pathMiss = (P.pathMiss or 0) + 1
+    return false
+end
+local function bucketOf(x, y, z)
+    local B = cfg.prRadius * 2 * cfg.prSoloScale
+    return math.floor(x / B), math.floor(y / B), bandOf(z)
+end
+local function addRecord(rec)
+    P.decals[#P.decals + 1] = rec
+    P.live = P.live + 1
+    local bx, by, bz = bucketOf(rec.x, rec.y, rec.z)
+    local k = bx .. ":" .. by .. ":" .. bz
+    local b = P.buckets[k]; if not b then b = {}; P.buckets[k] = b end
+    b[#b + 1] = rec
+end
+local function dropRecord(rec)
+    if rec.dead then return end
+    rec.dead = true; P.live = P.live - 1
+    destroyRec(rec)
+end
+-- the splashes near a point (same storey), live ones only; fn returns true to stop
+local function nearby(x, y, z, fn)
+    local bx, by, bz = bucketOf(x, y, z)
+    for ix = bx - 1, bx + 1 do
+        for iy = by - 1, by + 1 do
+            local b = P.buckets[ix .. ":" .. iy .. ":" .. bz]
+            if b then
+                for _, rec in ipairs(b) do
+                    if not rec.dead and math.abs(rec.z - z) < 60 then
+                        local dx, dy = rec.x - x, rec.y - y
+                        if fn(rec, dx * dx + dy * dy) then return true end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+-- this colour already shows here (a splash at least about as big, not painted over since): a new one
+-- would only stack another layer, so none is drawn (user: overlapping splashes looked like layers)
+local function shows(x, y, z, r, team)
+    local lim = (r * cfg.prSameIn) ^ 2
+    return nearby(x, y, z, function(rec, d2) return rec.t == team and not rec.covered and rec.r >= r * 0.75 and d2 <= lim end)
+end
+P.shows = shows
+-- another colour lands on older splashes: they are marked covered (the cap takes those first). Nothing
+-- is removed when a splash lands: a removed splash showed as the paint jumping about (user).
+local function coverUnder(x, y, z, r, team)
+    local lim = (r * cfg.prCoverIn) ^ 2
+    nearby(x, y, z, function(rec, d2) if rec.t ~= team and d2 <= lim then rec.covered = true end return false end)
+end
+local function compact()
+    local list = {}
+    for i = P.head, #P.decals do local rec = P.decals[i]; if rec and not rec.dead then list[#list + 1] = rec end end
+    P.decals, P.head, P.live, P.buckets = {}, 1, 0, {}
+    for _, rec in ipairs(list) do addRecord(rec) end
+end
+-- too many on this machine: the painted-over ones go first (oldest first), then the oldest
+local function capDecals()
+    if P.live <= cfg.prMaxDecals then return end
+    for i = P.head, #P.decals do
+        if P.live <= cfg.prMaxDecals - 50 then break end        -- some room: not again on the next shot
+        local rec = P.decals[i]
+        if rec and not rec.dead and rec.covered then dropRecord(rec) end
+    end
+    while P.live > cfg.prMaxDecals and P.head <= #P.decals do
+        local rec = P.decals[P.head]; P.head = P.head + 1
+        if rec and not rec.dead then dropRecord(rec) end
+    end
+    if P.head > 200 or #P.decals > 2 * P.live + 200 then compact() end
+end
+local function spawnDecal(ctx, x, y, z, nx, ny, nz, team, half, seed)
+    local GPS = findObj("/Script/Engine.Default__GameplayStatics")
+    local mat = loadObj(cfg.prMat)
+    local tinted = mat ~= nil                                  -- M_DeathDecal: colour through "Color"
+    if not mat then mat = loadObj(cfg.prMatAlt) end            -- the swirl splash: SetDecalColor
+    if not (GPS and mat) then
+        P.spawnFails = (P.spawnFails or 0) + 1
+        if not P.matMissing then P.matMissing = true; log("paint rush: " .. (mat and "GameplayStatics" or "paint decal material") .. " not found") end
+        return nil
+    end
+    local comp
+    local life = math.max(5, (GF.phaseEnd or 0) - os.time()) + cfg.prEndPad
+    pcall(function() comp = GPS:SpawnDecalAtLocation(ctx, mat, {X = cfg.prDepth, Y = half, Z = half}, {X = x, Y = y, Z = z}, decalRot(nx, ny, nz, seed), life) end)
+    if not valid(comp) then P.spawnFails = (P.spawnFails or 0) + 1; return nil end
+    P.seq = (P.seq or 0) + 1
+    if P.seq > 2000000000 then P.seq = 1 end
+    local seq = P.seq
+    pcall(function() comp:SetSortOrder(seq) end)              -- newer on top: the last colour shows
+    local c = COLORS[team]
+    local col = {R = c.R, G = c.G, B = c.B, A = 1.0}
+    if tinted then
+        pcall(function()
+            local mid = comp:CreateDynamicMaterialInstance()
+            mid:SetVectorParameterValue(FName("Color"), col)
+            mid:SetScalarParameterValue(FName("Roughness"), cfg.prRough)
+            mid:SetScalarParameterValue(FName("Metallic"), 0.0)
+        end)
+    else
+        pcall(function() comp:SetDecalColor(col) end)
+    end
+    local path
+    pcall(function() path = comp:GetFullName():match("^%S+%s+(.+)$") end)
+    return path or "", seq
+end
+-- a splash of this team's colour at a hit (every machine, from the same shot, fight only); on a floor
+-- two smaller drops further along the shot (fx, fy: its direction on the floor), placed from the seed.
+-- Where the colour already shows, nothing new is drawn (the host counts the shot all the same).
+local function onePatch(ctx, x, y, z, nx, ny, nz, team, r, half, seed)
+    if shows(x, y, z, r, team) then return "shows" end
+    coverUnder(x, y, z, r, team)
+    local path = spawnDecal(ctx, x, y, z, nx, ny, nz, team, half, seed)
+    if path == nil then return nil end
+    addRecord({p = path ~= "" and path or nil, x = x, y = y, z = z, r = r, t = team})
+    return "drawn"
+end
+function P.splash(ctx, x, y, z, nx, ny, nz, team, seed, fx, fy)
+    if GF.phase ~= FIGHT then return false end
+    local r = radiusOf(team)
+    local half = r * cfg.prDecalScale
+    if onePatch(ctx, x, y, z, nx, ny, nz, team, r, half, seed) == nil then return false end
+    if fx and nz >= cfg.prFloorNz then
+        local sd = math.floor(seed or 0)
+        for i = 1, cfg.prDrops do
+            local f = half * (0.9 + 0.5 * i) + ((sd * 7 + i * 13) % 31) - 15
+            local dh = half * math.max(0.1, 0.45 - 0.12 * i)
+            onePatch(ctx, x + fx * f, y + fy * f, z, nx, ny, nz, team, dh / cfg.prDecalScale, dh, sd + i * 97)
+        end
+    end
+    capDecals()
+    return true
+end
+-- the list forgotten (a phase change, another mode): the decals stay until their life span is over
+local function clearDecals()
+    P.decals, P.head, P.live, P.buckets = {}, 1, 0, {}
+end
+P.clearDecals = clearDecals
+-- shots whose colour this machine does not know yet: drawn once the team message is in (10 s at most)
+local function flushPending()
+    local t, keep = msNow(), {}
+    for _, s in ipairs(P.pend) do
+        local team = GF.teams[s.key]
+        local ctx = team and localPC()
+        if team and ctx then P.splash(ctx, s.x, s.y, s.z, s.nx, s.ny, s.nz, team, s.seed, s.fx, s.fy)
+        elseif t - s.t < 10000 then keep[#keep + 1] = s end
+    end
+    P.pend = keep
+end
+
+-- every machine, the game's shot multicast (SpawnShotEffect(Client), a hit, during the fight)
+GF.prShot = function(shooter, ep, hitRot, seed)
+    if GF.kind ~= KP or GF.phase ~= FIGHT or not valid(shooter) then return end
+    local x, y, z = xyz(ep); if not x then return end
+    local key = bodyKeyOf(shooter)
+    if key <= 0 then return end
+    local team = GF.teams[key]
+    -- it hit a player: nothing (a body shows its own team colour only; the host does not count it)
+    if findVictim(shooter, {X = x, Y = y, Z = z}) then return "body" end
+    local nx, ny, nz = normalOf(hitRot)
+    local fx, fy
+    local from = locOf(shooter)
+    if from then
+        local dx, dy = x - from.X, y - from.Y
+        local d = math.sqrt(dx * dx + dy * dy)
+        if d > 1 then fx, fy = dx / d, dy / d end
+    end
+    if not team then
+        if #P.pend < 200 then
+            P.pend[#P.pend + 1] = {key = key, x = x, y = y, z = z, nx = nx, ny = ny, nz = nz, seed = seed, fx = fx, fy = fy, t = msNow()}
+        end
+        return "pending"
+    end
+    return P.splash(shooter, x, y, z, nx, ny, nz, team, seed, fx, fy) and "splash" or "fail"
+end
+
+-- ----- the score (host) -----
+-- a disc of floor cells to this team; a cell another colour had is taken over
+function P.mark(x, y, z, r, team)
+    local C = cfg.prCell
+    local band = bandOf(z) + 32
+    local x0, x1 = math.floor((x - r) / C), math.floor((x + r) / C)
+    local y0, y1 = math.floor((y - r) / C), math.floor((y + r) / C)
+    local r2, n = r * r, 0
+    for ix = x0, x1 do
+        local cx = (ix + 0.5) * C - x
+        for iy = y0, y1 do
+            local cy = (iy + 0.5) * C - y
+            if cx * cx + cy * cy <= r2 then
+                local k = ((ix + 2000000) * 4000000 + (iy + 2000000)) * 64 + band
+                local old = P.cells[k]
+                if old ~= team then
+                    if old then P.cnt[old] = (P.cnt[old] or 0) - 1 end
+                    P.cnt[team] = (P.cnt[team] or 0) + 1
+                    P.cells[k] = team
+                    n = n + 1
+                end
+            end
+        end
+    end
+    return n
+end
+local function painted() local s = 0; for t = 1, 5 do s = s + math.max(0, P.cnt[t] or 0) end; return s end
+-- share of the map's floor in tenths of a percent (the floor: survey, else the estimate; never less
+-- than what is painted, so the colours add up to 100 at most)
+function P.tenths(team)
+    local d = math.max(P.total or P.est or 0, painted(), 1)
+    return math.min(1000, math.floor(1000 * math.max(0, P.cnt[team] or 0) / d + 0.5))
+end
+-- host, SpawnShotEffect(Server): a shot that landed. Floor only; a player or a wall does not count.
+GF.prServerShot = function(shooter, ep, hitRot)
+    if GF.kind ~= KP or GF.phase ~= FIGHT or not valid(shooter) then return end
+    local x, y, z = xyz(ep); if not x then return end
+    local key = bodyKeyOf(shooter)
+    if key <= 0 then return end
+    if findVictim(shooter, {X = x, Y = y, Z = z}) then return "body" end
+    local _, _, nz = normalOf(hitRot)
+    if nz < cfg.prFloorNz then return "wall" end
+    local team = GF.hostTeams[key] or P.assignOne(key)
+    P.mark(x, y, z, radiusOf(team), team)
+    return "floor"
+end
+
+-- ----- the floor of the map (host, spread over ticks) -----
+-- Downward traces on a grid over the map's spawn points (+ margin), up to two floors per column.
+-- Only for the percentage: the winner is the colour with the most cells whatever the floor is.
+local KSL_PATH = "/Script/Engine.Default__KismetSystemLibrary"
+local TRACE_COL = {R = 1, G = 0, B = 0, A = 1}
+-- nil = the call failed; false = nothing below; true, z, normal z (nil when the details did not come back)
+local function traceDown(ctx, x, y, z1, z2)
+    local ksl = findObj(KSL_PATH); if not ksl then return nil end
+    local out = {}
+    local ok, r = pcall(function() return ksl:LineTraceSingle(ctx, {X = x, Y = y, Z = z1}, {X = x, Y = y, Z = z2}, 0, true, {}, 0, out, true, TRACE_COL, TRACE_COL, 0) end)
+    if not ok then return nil end
+    if not r then return false end
+    local hz, hn
+    pcall(function() local ip = out.ImpactPoint; hz = ip and ip.Z end)
+    if type(hz) ~= "number" then pcall(function() local l = out.Location; hz = l and l.Z end) end
+    pcall(function() local n = out.ImpactNormal; hn = n and n.Z end)
+    if type(hz) ~= "number" then hz = nil end
+    if type(hn) ~= "number" then hn = nil end
+    return true, hz, hn
+end
+P.traceDown = traceDown
+local function surveyStart()
+    P.sv, P.total, P.est = nil, nil, nil
+    local pts = {}
+    pcall(function() pts = candidates() end)
+    if #pts == 0 then local l = hostCenter(); if l then pts = {l} end end
+    if #pts == 0 then return end
+    local x0, x1, y0, y1, z0, z1 = math.huge, -math.huge, math.huge, -math.huge, math.huge, -math.huge
+    for _, p in ipairs(pts) do
+        x0, x1 = math.min(x0, p.X), math.max(x1, p.X)
+        y0, y1 = math.min(y0, p.Y), math.max(y1, p.Y)
+        z0, z1 = math.min(z0, p.Z), math.max(z1, p.Z)
+    end
+    local M, C = cfg.prMargin, cfg.prCell
+    x0, x1, y0, y1 = x0 - M, x1 + M, y0 - M, y1 + M
+    local W, H = x1 - x0, y1 - y0
+    P.est = math.floor(W * H / (C * C) * cfg.prEstFill)
+    if GF.flags.nosurvey then return end
+    local s = math.max(cfg.prSurveyStep, math.sqrt(W * H / cfg.prSurveyMax))
+    local nx, ny = math.max(1, math.ceil(W / s)), math.max(1, math.ceil(H / s))
+    P.sv = {x0 = x0, y0 = y0, s = s, nx = nx, ny = ny, n = nx * ny, i = 0, zTop = z1 + 2500, zBot = z0 - 1500,
+        zLo = z0 - 600, zHi = z1 + 2000, floors = 0, cols = 0, errs = 0, t0 = os.clock()}
+end
+P.surveyStart = surveyStart
+local function surveyDone(sv)
+    sv.done = true
+    local found = sv.floors + sv.cols
+    if found >= 30 then P.total = math.floor(found * (sv.s / cfg.prCell) ^ 2) end
+    log(string.format("paint rush survey: %d floors, %d columns without details, %d errors, step %.0f: floor %s cells (estimate %s), %.2f s cpu",
+        sv.floors, sv.cols, sv.errs, sv.s, tostring(P.total), tostring(P.est), os.clock() - sv.t0))
+end
+local function surveyStep(ctx, budget)
+    local sv = P.sv
+    for _ = 1, budget do
+        if sv.i >= sv.n then return surveyDone(sv) end
+        local ix, iy = sv.i % sv.nx, sv.i // sv.nx
+        sv.i = sv.i + 1
+        local x, y = sv.x0 + (ix + 0.5) * sv.s, sv.y0 + (iy + 0.5) * sv.s
+        local z = sv.zTop
+        for _ = 1, cfg.prLayers do
+            local hit, hz, hn = traceDown(ctx, x, y, z, sv.zBot)
+            if hit == nil then sv.errs = sv.errs + 1; break end
+            if not hit then break end
+            if not hz then sv.cols = sv.cols + 1; break end
+            if hz >= sv.zLo and hz <= sv.zHi and (hn or 1) >= cfg.prFloorNz then sv.floors = sv.floors + 1 end
+            z = hz - 250                                   -- the next storey down (a slab is never counted twice)
+            if z <= sv.zBot then break end
+        end
+        if sv.errs >= 20 then
+            sv.done = true
+            log("paint rush survey: the trace call fails, the floor is the estimate (" .. tostring(P.est) .. " cells)")
+            return
+        end
+    end
+end
+P.surveyStep = surveyStep
+
+-- ----- round start (host, StartRound) -----
+-- random teams of two: n players = ceil(n/2) colours, at least 2, at most 5 (more than 10 players:
+-- bigger teams); an odd count leaves one colour with a single player, who paints twice the area
+GF.prStart = function()
+    GF.hostTeams = {}; GF.botTeam = {}
+    local list = members()
+    for i = #list, 2, -1 do local j = math.random(i); list[i], list[j] = list[j], list[i] end
+    local n = #list
+    local nt = math.min(5, math.max(1, math.ceil(n / 2)))
+    if n >= 2 then nt = math.max(2, nt) end
+    P.nTeams = nt
+    for i, m in ipairs(list) do GF.hostTeams[m.key] = ((i - 1) % nt) + 1 end
+    P.cells = {}; P.cnt = {0, 0, 0, 0, 0}; P.rr = 0; P.finalSent = nil; P.loudSet = {}
+    surveyStart()
+    local sizes, parts = counts(true), {}
+    for t = 1, nt do parts[#parts + 1] = NAMES[t] .. " " .. (sizes[t] or 0) end
+    log("paint rush teams: " .. table.concat(parts, ", ") .. "; floor estimate " .. tostring(P.est))
+end
+
+-- ----- messages -----
+local function send(sd)
+    local an = GF.anchor
+    if not (valid(an) and isLoud(an)) then return false end
+    return (pcall(function() an["SpawnShotEffect(Client)"](an, muzzleOf(an), false, {Pitch = 0, Yaw = 0, Roll = 0}, sd) end))
+end
+P.send = send
+function P.encTeam(t, key) return TEAM_MSG + t * 1000000 + key end
+function P.encScore(t, n, tenths) return SCORE_MSG + t * 100000 + math.min(9, n) * 10000 + math.max(0, math.min(1000, tenths)) end
+local function sendScores()
+    local s = counts(true)
+    for t = 1, P.nTeams or 2 do send(P.encScore(t, s[t] or 0, P.tenths(t))) end
+end
+P.sendScores = sendScores
+-- every machine: 980,000,000 .. 999,999,999 from the dispatcher
+GF.prMsg = function(sd)
+    if sd >= SCORE_MSG and sd < SCORE_MSG + 1000000 then
+        local v = sd - SCORE_MSG
+        local t, n, tenths = v // 100000, (v // 10000) % 10, v % 10000
+        if t >= 1 and t <= 5 and tenths <= 1000 then P.score[t] = tenths; P.members[t] = n end
+    elseif sd >= TEAM_MSG and sd < TEAM_MSG + 6000000 then
+        local v = sd - TEAM_MSG
+        local t, key = v // 1000000, v % 1000000
+        if t >= 1 and t <= 5 and key >= 1 and key <= 999 then GF.teams[key] = t end
+    end
+end
+
+-- ----- the end (every machine; the host's answer goes out as WIN kind 5 = a colour, 6 = a draw) -----
+GF.prWinner = function()
+    local list = {}
+    for t = 1, 5 do
+        local v
+        if GF.amServer then v = P.cnt[t] or 0 else v = P.score[t] or 0 end
+        if v > 0 then list[#list + 1] = {t = t, v = v} end
+    end
+    table.sort(list, function(a, b) if a.v ~= b.v then return a.v > b.v end return a.t < b.t end)
+    local top = list[1]
+    if not top then GF.winner = "NO PAINT"; return 6, 0, 0 end
+    local tenths = GF.amServer and P.tenths(top.t) or (P.score[top.t] or 0)
+    if list[2] and list[2].v == top.v then GF.winner = "DRAW  " .. pctText(tenths); return 6, math.min(999, math.max(1, tenths)), 0 end
+    GF.winner = NAMES[top.t] .. " TEAM  " .. pctText(tenths)
+    return 5, math.min(999, tenths), top.t
+end
+GF.prWinText = function(kind, kills, key)
+    if kind == 5 then return (NAMES[key] or "?") .. " TEAM  " .. pctText(kills) end
+    if (kills or 0) <= 0 then return "NO PAINT" end
+    return "DRAW  " .. pctText(kills)
+end
+
+-- ----- phases (every machine, from setPhaseLocal) -----
+GF.prPhase = function(p)
+    if p ~= FIGHT then clearDecals(); P.pend = {} end        -- never touched again: their life span ends them
+    if p == HIDE or p == IDLE then P.score = {}; P.members = {}; P.marked = {} end
+end
+
+-- ----- HUD (every machine, from updateHud) -----
+-- the centre line; the health bar means nothing here (nobody is hurt): hidden while the mode runs
+-- the phase line: top-left in this mode's round (user), back to the top middle otherwise (the end
+-- screen's winner line stays in the middle)
+local function hudCorner(h, corner)
+    if P.cornerHud == h and P.cornerOn == corner then return end
+    pcall(function()
+        local s = h.phase.Slot
+        if corner then
+            s:SetAnchors({Minimum = {X = 0, Y = 0}, Maximum = {X = 0, Y = 0}}); s:SetAlignment({X = 0, Y = 0}); s:SetPosition({X = 28, Y = 22})
+        else
+            s:SetAnchors({Minimum = {X = 0.5, Y = 0}, Maximum = {X = 0.5, Y = 0}}); s:SetAlignment({X = 0.5, Y = 0}); s:SetPosition({X = 0, Y = 212})
+        end
+    end)
+    P.cornerHud, P.cornerOn = h, corner
+end
+P.hudCorner = hudCorner
+GF.prHud = function(h, pawn, pc)
+    hudCorner(h, GF.kind == KP and (GF.phase == HIDE or GF.phase == FIGHT))
+    local on = GF.kind == KP and GF.phase ~= IDLE
+    if on then
+        if P.barHud ~= h or P.barSeen ~= h.barOn then
+            pcall(function() h.bar:SetVisibility(1) end); pcall(function() h.hpText:SetVisibility(1) end)
+            P.barHud, P.barSeen = h, h.barOn
+        end
+    elseif P.barHud then
+        if P.barHud == h then pcall(function() local v = h.barOn and 4 or 1; h.bar:SetVisibility(v); h.hpText:SetVisibility(v) end) end
+        P.barHud, P.barSeen = nil, nil
+    end
+    if not on then return nil end
+    local mt = GF.teams[myKey()]
+    local left = math.max(0, GF.phaseEnd - now())
+    local clock = string.format("%d:%02d", left // 60, left % 60)
+    if GF.phase == HIDE then return "PAINT RUSH IN " .. clock .. "  -  " .. (mt and ("YOU ARE " .. NAMES[mt]) or "TEAMS...") end
+    if GF.phase == FIGHT then
+        if mt then return "PAINT RUSH  " .. clock .. "  -  YOU: " .. NAMES[mt] .. "  " .. pctText(P.score[mt] or 0) end
+        return "PAINT RUSH  " .. clock .. "  -  PAINT THE FLOOR!"
+    end
+    return nil                                            -- the end: the winner line
+end
+local function cut(s, n)
+    local ok, len = pcall(utf8.len, s)
+    if not ok or not len or len <= n then return s end
+    local ok2, at = pcall(utf8.offset, s, n - 1)
+    if ok2 and at then return s:sub(1, at - 1) .. ".." end
+    return s
+end
+-- the scoreboard (top right): each colour with its share of the floor, best first, then its players;
+-- more than fits: one line per colour
+GF.prLines = function(pc)
+    if GF.kind ~= KP or GF.phase == IDLE then return nil end
+    local myName; pcall(function() myName = nameOf(pc.PlayerState) end)
+    local names = {}
+    for _, m in ipairs(members()) do
+        local t = GF.teams[m.key]
+        if t then names[t] = names[t] or {}; table.insert(names[t], m.name or "?") end
+    end
+    local order = {}
+    for t = 1, 5 do if names[t] or (P.members[t] or 0) > 0 or (P.score[t] or 0) > 0 then order[#order + 1] = t end end
+    table.sort(order, function(a, b)
+        local sa, sb = P.score[a] or 0, P.score[b] or 0
+        if sa ~= sb then return sa > sb end
+        return a < b
+    end)
+    local full = {}
+    for _, t in ipairs(order) do
+        local col, list = "pr" .. t, names[t] or {}
+        table.sort(list)
+        full[#full + 1] = {t = NAMES[t] .. "  " .. pctText(P.score[t] or 0), c = col}
+        for _, n in ipairs(list) do full[#full + 1] = {t = "  " .. n .. (n == myName and " (you)" or ""), c = col} end
+    end
+    if #full <= ROWS then return full end
+    local short = {}
+    for _, t in ipairs(order) do
+        local who = cut(table.concat(names[t] or {}, ", "), 26)
+        short[#short + 1] = {t = NAMES[t] .. "  " .. pctText(P.score[t] or 0) .. (who ~= "" and ("   " .. who) or ""), c = "pr" .. t}
+    end
+    return short
+end
+
+-- ----- tick (every machine, from GF.Tick; no loop of its own) -----
+-- gun bodies: no paint decal on them (a splat box reaches anyone standing in it); host: every gun
+-- body always relevant, so each machine gets every shot (a far one too) and can draw its splash
+local function bodies(host)
+    local alive = {}
+    for _, c in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
+        if valid(c) then
+            local a = addr(c)
+            alive[a] = true
+            if not P.noDecal[a] then
+                pcall(function() c.Mesh:SetReceivesDecals(false) end)
+                P.noDecal[a] = true
+            end
+            if host and not P.loudSet[a] and not GF.relays[a] and hasPS(c) then
+                pcall(function() if not c.bAlwaysRelevant then c.bAlwaysRelevant = true end end)
+                P.loudSet[a] = true
+            end
+        end
+    end
+    for a in pairs(P.noDecal) do if not alive[a] then P.noDecal[a] = nil end end
+    for a in pairs(P.loudSet) do if not alive[a] then P.loudSet[a] = nil end end
+    for a in pairs(P.marked) do if not alive[a] then P.marked[a] = nil end end
+end
+P.bodies = bodies
+-- every player's body in their team's colour (as Color War), once per body and colour; a body takes
+-- paint once it is linked (or 4 s into the fight)
+local function bodyColours()
+    local late = GF.fightAt and msNow() - GF.fightAt > 4000
+    for _, c in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
+        local a = valid(c) and addr(c)
+        if a and not GF.relays[a] and hasPS(c) then
+            local t = GF.teams[bodyKeyOf(c)]
+            if t and COLORS[t] then
+                local linked = GF.linked[a] ~= nil
+                local tag = t .. (linked and "L" or "")
+                if P.marked[a] ~= tag and (linked or late) then
+                    pcall(paintAll, c, channel(COLORS[t]))
+                    P.marked[a] = tag
+                end
+            end
+        end
+    end
+end
+P.bodyColours = bodyColours
+-- hold the button to keep firing (the game fires on the press only): from the second tick it is held,
+-- one shot per tick when the gun is ready (~3 a second). Not with a cursor on screen (a menu, the chat)
+local function holdFire(pawn, pc)
+    if not (GF.kind == KP and GF.phase == FIGHT and pc and isGunBody(pawn)) then P.lmb = nil; return end
+    local down = false
+    pcall(function() down = pc:IsInputKeyDown({KeyName = FName("LeftMouseButton")}) == true end)
+    local was = P.lmb
+    P.lmb = down
+    if not (down and was) then return end
+    local cursor = false
+    pcall(function() cursor = pc.bShowMouseCursor == true end)
+    if cursor or GF.posing or not canShootNow(pawn) then return end
+    local cool = 1
+    pcall(function() cool = pawn.GunCoolTime end)
+    if type(cool) ~= "number" or cool > 0 then return end
+    local ok, e = pcall(function() pawn:InpActEvt_IA_Shot_K2Node_EnhancedInputActionEvent_3({}, 0.0, 0.0, nil) end)
+    if ok then P.held = (P.held or 0) + 1 elseif not P.holdErr then P.holdErr = true; log("paint rush hold fire " .. tostring(e)) end
+end
+P.holdFire = holdFire
+local function hostTick()
+    local ph = GF.phase
+    if ph == ENDP then
+        if P.finalSent ~= GF.round then P.finalSent = GF.round; sendScores() end    -- the final board
+        return
+    end
+    if not GF.cfg.enabled or (ph ~= HIDE and ph ~= FIGHT) then return end
+    local list = members()
+    for _, m in ipairs(list) do if not GF.hostTeams[m.key] then P.assignOne(m.key) end end
+    if P.sv and not P.sv.done then local ctx = localPC(); if ctx then surveyStep(ctx, cfg.prSurveyPerTick) end end
+    -- one player's colour per tick in turn (late joiners, missed ones), every colour's score each ~1 s
+    P.rr = (P.rr or 0) + 1
+    if #list > 0 then local k = list[(P.rr % #list) + 1].key; send(P.encTeam(GF.hostTeams[k], k)) end
+    if P.rr % 3 == 0 then sendScores() end
+end
+-- my gun fires faster in this mode's fight; the game's own pace anywhere else
+local function gunPace(pawn)
+    if not isGunBody(pawn) then return end
+    local want = (GF.kind == KP and GF.phase == FIGHT) and cfg.prCoolSec or nil
+    pcall(function()
+        local v = pawn["Gun Cool TimeDefault"]
+        if type(v) ~= "number" then return end
+        if want and v ~= want then pawn["Gun Cool TimeDefault"] = want
+        elseif not want and v == cfg.prCoolSec then pawn["Gun Cool TimeDefault"] = cfg.prGameCool end
+    end)
+end
+P.gunPace = gunPace
+GF.prTick = function(pawn, pc)
+    if P.world ~= GF.worldAddr then P.world = GF.worldAddr; fresh() end     -- the old world's splashes went with it
+    gunPace(pawn)
+    if GF.kind ~= KP then
+        if (P.live or 0) > 0 then clearDecals() end                        -- another mode now
+        return
+    end
+    if GF.phase == IDLE then P.lmb = nil; return end
+    holdFire(pawn, pc)
+    P.bt = (P.bt or 0) + 1
+    if P.bt % 3 == 0 then bodies(GF.amServer) end
+    if GF.phase == HIDE or GF.phase == FIGHT then bodyColours() end
+    if GF.phase == FIGHT and #P.pend > 0 then flushPending() end
+    if GF.amServer and not GF.sending then hostTick() end
+end
+
+-- ----- test key F5 (host, "test" flag): my own colour -> the next one (to paint over a colour alone) -----
+GF.prTestSwap = function()
+    local k = myKey()
+    if not (GF.amServer and k and k > 0) then return end
+    local nt = math.max(2, P.nTeams or 2)
+    P.nTeams = nt
+    local t = ((GF.hostTeams[k] or 1) % nt) + 1
+    GF.hostTeams[k] = t
+    send(P.encTeam(t, k))
+    log("paint rush test: my colour is now " .. NAMES[t])
+end
+
+-- ----- test key F6 (host, "test" flag): my own shot at the floor a few metres away, real pipeline -----
+GF.prTestShot = function(p)
+    local l = locOf(p); if not l then return end
+    local a, d = math.random() * math.pi * 2, 300 + math.random() * 500
+    local x, y, z = l.X + math.cos(a) * d, l.Y + math.sin(a) * d, l.Z - 90
+    local hit, hz = traceDown(localPC() or p, x, y, l.Z + 200, l.Z - 1000)
+    if hit and hz then z = hz end
+    local ok, e = pcall(function() p["SpawnShotEffect(Server)"](p, {X = x, Y = y, Z = z}, true, {Pitch = 0, Yaw = 0, Roll = 0}, math.random(0, 9999)) end)
+    log("paint rush test shot " .. (ok and string.format("at %.0f,%.0f,%.0f", x, y, z) or ("failed " .. tostring(e))))
+end
+end
+GF.prBuildOk, GF.prBuildErr = pcall(GF.prBuild)
+log(GF.prBuildOk and "paint rush on the board"
+    or ("paint rush build error " .. tostring(GF.prBuildErr)))
+
 
 -- ---------- loop (every machine) ----------
 -- host: start our round when the game's match starts (after Play -> map -> Start Game), clean up
@@ -2527,6 +3296,10 @@ function GF.Tick()
         end
         for a in pairs(GF.gunVis) do if not alive[a] then GF.gunVis[a] = nil end end
     end
+    if GF.prTick then
+        local ok, e = pcall(GF.prTick, pawn, pc)
+        if not ok and GF.prErr ~= tostring(e) then GF.prErr = tostring(e); log("paint rush " .. GF.prErr) end
+    end
     updateVisibility(pawn)
     if GF.phase == FIGHT or GF.phase == ENDP then linkHusks() elseif GF.phase == IDLE and next(GF.linked) then GF.linked = {} end
     updateHud(pawn, pc)
@@ -2542,7 +3315,7 @@ function GF.Tick()
     GF.crumbTick = (GF.crumbTick or 0) + 1
     if GF.phase ~= IDLE and GF.crumbTick % 10 == 0 and GF.amServer then recordCrumbs() end
     -- host: the fight is over when one is left standing (counted once two or more were in it)
-    if GF.cfg.enabled and GF.phase == FIGHT and not GF.sending and GF.amServer and GF.kind ~= KIND_TEAM then
+    if GF.cfg.enabled and GF.phase == FIGHT and not GF.sending and GF.amServer and GF.kind ~= KIND_TEAM and GF.kind ~= GF.KIND_PAINT then
         -- in = any player with a body that is not out (one still being armed counts too)
         local n = 0
         for _, c in ipairs(FindAllOf("PlayerController") or {}) do
@@ -2667,6 +3440,7 @@ if not GF.keysV3 and not GF.flags.nokeys then
             local pc = localPC(); local p = pc and pc.Pawn
             if not (isGunBody(p) and isServer(p) and GF.phase == FIGHT) then return end
             if GF.kind == KIND_BOMB then testPass(); return end
+            if GF.kind == GF.KIND_PAINT then if GF.prTestSwap then pcall(GF.prTestSwap) end return end
             local l, best, bd = locOf(p), nil, nil
             for _, bt in ipairs(GF.bots) do
                 local b = bt.pawn
@@ -2732,4 +3506,4 @@ function GF.checkUpdate()
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v19 (Paint Bomb: no fuse clock, a beep that speeds up, explosion sound and effect, fuse 13-15 s; Color War: everybody painted whole in their colour; v18: two guns in first person fixed: my third-person gun stays hidden there; v17: crash fix: no kept component objects; the game's font on the mod texts; bots without name tags; board dots; mode name bottom right; spectate bar off after a match, BOT when watching a bot; Color War board lists bots; v16: review fixes; v15: mode on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
+log("loaded v20 (Paint Rush: teams of two paint the floor, the game's splash in team colours, fire every 0.25 s, hold to fire; v19 Paint Bomb: no fuse clock, a beep that speeds up, explosion sound and effect, fuse 13-15 s; Color War: everybody painted whole in their colour; v18: two guns in first person fixed: my third-person gun stays hidden there; v17: crash fix: no kept component objects; the game's font on the mod texts; bots without name tags; board dots; mode name bottom right; spectate bar off after a match, BOT when watching a bot; Color War board lists bots; v16: review fixes; v15: mode on the board arrows: Gunfight, Paint Bomb, Color War; mod version bottom left; v13: stability, shot dead = out, last one standing wins)")
