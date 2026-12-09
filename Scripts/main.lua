@@ -1200,6 +1200,7 @@ end
 
 -- host: everybody back to the body they picked (normal game)
 function GF.DisarmAll()
+    if not amHost() then return end
     for _, pc in ipairs(FindAllOf("PlayerController") or {}) do
         local pawn = pc.Pawn
         if isHunter(pawn) then spawnBodyFor(pc, pawn, nil) end
@@ -1333,6 +1334,13 @@ function GF.Tick()
         GF.worldAddr = world; GF.settle = 0
         GF.hud = nil; GF.lastPawn = nil; GF.gunHidden = {}; GF.ammoSaved = {}; GF.bots = {}; GF.botSet = {}
         GF.linked = {}; GF.husks = {}; GF.loud = {}; GF.relays = {}; GF.sending = nil; GF.anchor = nil
+        -- a new world = joined or left a room (matches run in the lobby's world). Nothing from the old
+        -- room may carry over: a client that left mid-round would keep hiding everybody, and someone
+        -- who hosted Gunfight would show it in a friend's normal room. Clients turn on again from the
+        -- host's messages; a host re-reads mode.txt.
+        GF.round = (GF.round or 0) + 1            -- cancels pending round timers
+        GF.phase = IDLE; GF.phaseEnd = 0; GF.matchClock = false; GF.kills = {}; GF.hits = {}
+        GF.modeOn = false; GF.hostDecided = nil; GF.lastMain = nil; GF.panel = nil; GF.fightText = nil
         return
     end
     GF.settle = (GF.settle or 0) + 1
@@ -1450,6 +1458,9 @@ GF.Enable = function(on) if on then GF.StartRound() else GF.EndRound() end end
 -- ---------- auto update ----------
 -- update.ps1 (next to this mod) fetches a newer version from GitHub in the background; it takes
 -- effect at the next game start. update_status.txt says what happened.
+-- gf_spawn.dll starts it with no console window (loading the DLL is all it takes). os.execute is
+-- only the fallback: it goes through cmd.exe, whose console (Windows Terminal on Windows 11) pops
+-- up over the game for a moment. The DLL is never in the update list: Windows locks it while loaded.
 if not GF.updateStarted and not GF.flags.noupdate then
     GF.updateStarted = true
     local dir = GF.dir:gsub("/", "\\"):gsub("\\+$", "")
@@ -1457,20 +1468,30 @@ if not GF.updateStarted and not GF.flags.noupdate then
     if f then
         f:close()
         os.remove(dir .. "\\update_status.txt")
-        pcall(function()
-            os.execute('cd /d "' .. dir .. '" && start "" /B powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File update.ps1')
-        end)
+        if os.getenv("TEMP") then os.remove(os.getenv("TEMP") .. "\\MecchaGunfight_update_status.txt") end
+        local how = "dll"
+        local ok, r = pcall(package.loadlib, dir .. "\\gf_spawn.dll", "*")
+        if not (ok and r) then
+            how = "cmd"
+            pcall(function()
+                os.execute('cd /d "' .. dir .. '" && start "" /B powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File update.ps1')
+            end)
+        end
+        log("update check started (" .. how .. ")")
         GF.updateWatch = os.time()
     end
 end
 function GF.checkUpdate()
     if not GF.updateWatch then return end
     if os.time() - GF.updateWatch > 180 then GF.updateWatch = nil; return end
-    local f = io.open(GF.dir .. "update_status.txt", "r"); if not f then return end
+    local f = io.open(GF.dir .. "update_status.txt", "r")
+    if not f and os.getenv("TEMP") then f = io.open(os.getenv("TEMP") .. "\\MecchaGunfight_update_status.txt", "r") end
+    if not f then return end
     local st = f:read("*l") or ""; f:close()
     GF.updateWatch = nil
     log("update: " .. st)
-    if st:find("^updated") then GF.updateMsg = "GUNFIGHT MOD UPDATED - RESTART THE GAME" end
+    if st:find("^updated") then GF.updateMsg = "GUNFIGHT MOD UPDATED - RESTART THE GAME"
+    elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v4 (Gunfight game mode on the board, auto update, 2-hit kills)")
+log("loaded v6 (Gunfight board mode, windowless auto update, room-change reset)")
