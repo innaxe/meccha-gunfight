@@ -856,7 +856,7 @@ local function updateHud(pawn, pc)
     if h.last.hp ~= hp then h.last.hp = hp; pcall(function() h.bar:SetPercent(hp / GF.cfg.maxHp) end) end
     setText("hpText", h.hpText, "HP " .. hp)
     local left = math.max(0, GF.phaseEnd - now())
-    local clock = GF.matchClock and "" or string.format("  %d:%02d", left // 60, left % 60)   -- match: the game's clock shows it
+    local clock = string.format("  %d:%02d", left // 60, left % 60)
     local phaseText = ""
     if GF.phase == HIDE then phaseText = "HIDE" .. clock .. "  -  RUN, HIDE, PAINT YOURSELF (F)"
     elseif GF.phase == FIGHT then phaseText = "FIGHT" .. clock .. "  -  SHOOT!"
@@ -971,12 +971,13 @@ function GF.Pose()
         poseCamera(pawn)
     end
     setGunVisible(pawn, false)            -- after the switch: going third person shows the gun again
+    setAmmo(pawn, false)                  -- no shooting while posing
     later(poseMs, function()
         GF.posing = nil
         pcall(function()
             if valid(pawn) then
                 stopMontage(pawn, m)
-                if GF.phase ~= HIDE then setGunVisible(pawn, true); gunPose(pawn) end
+                if GF.phase ~= HIDE then setGunVisible(pawn, true); setAmmo(pawn, true); gunPose(pawn) end
                 -- back to first person (still this player's body, still fighting)
                 local pc2 = localPC(); local now = pc2 and pc2.Pawn
                 if wasFps and GF.phase == FIGHT and valid(now) and addr(now) == addr(pawn) then setView(pawn, "FPS") end
@@ -1537,7 +1538,10 @@ function GF.Tick()
     if GF.phase == HIDE and valid(pawn) and isServer(pawn) then
         for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do if valid(h) and addr(h) ~= addr(pawn) and not GF.relays[addr(h)] then setAmmo(h, false) end end
     elseif GF.phase ~= HIDE and valid(pawn) and isServer(pawn) and next(GF.ammoSaved) then
-        for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do if valid(h) and GF.ammoSaved[addr(h)] ~= nil then setAmmo(h, true) end end
+        local posingA = GF.posing and valid(GF.posing.pawn) and addr(GF.posing.pawn)
+        for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do
+            if valid(h) and GF.ammoSaved[addr(h)] ~= nil and addr(h) ~= posingA then setAmmo(h, true) end
+        end
     end
     local alive = {}
     for _, h in ipairs(FindAllOf(HUNTER_SHORT) or {}) do if valid(h) then if GF.phase ~= IDLE then applySize(h) end; alive[addr(h)] = true end end
@@ -1652,4 +1656,4 @@ function GF.checkUpdate()
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v9 (E pose 1 s, camera behind; gun body = hiding size, respawn fix, hunter hides too, clock fix, R hide only, held pose)")
+log("loaded v10 (no shooting during E, mod clock on every screen; E pose 1 s, camera behind; gun body = hiding size, respawn fix, hunter hides too, clock fix, R hide only, held pose)")
