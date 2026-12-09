@@ -83,7 +83,14 @@ end
 
 local function valid(o) return o ~= nil and o.IsValid ~= nil and o:IsValid() end
 local function addr(o) return o:GetAddress() end
-local function isHunter(o) return valid(o) and o:GetClass():GetFName():ToString() == HUNTER_SHORT end
+-- any hunter body: our gun body and the game's own hunters (Hunter_Cube, Hunter_Default, ... are subclasses)
+local HUNTER_PREFIX = "BP_FirstPersonCharacter_cLeon_Character_Hunter"
+local function isHunterName(n) return n:sub(1, #HUNTER_PREFIX) == HUNTER_PREFIX end
+local function isHunter(o) return valid(o) and isHunterName(o:GetClass():GetFName():ToString()) end
+-- only the gun body this mod spawns
+local function isGunBody(o) return valid(o) and o:GetClass():GetFName():ToString() == HUNTER_SHORT end
+-- wall clock in ms (os.time() only counts whole seconds)
+local function msNow() return math.floor(os.clock() * 1000) end
 
 local function isServer(actor)
     local ok, r = pcall(function() return actor:HasAuthority() end)
@@ -234,22 +241,70 @@ function GF.players()
 end
 
 -- ---------- size ----------
-local SIZE = {["0point5"] = 0.5, ["1point0"] = 1.0, ["1point4"] = 1.4, ["1point7"] = 1.7}
-local function sizeOf(ps)
-    local f = 1.0
+-- A gun body is exactly as big as the body its player was hiding in. The game's bodies (measured):
+-- {mesh scale, capsule half height, capsule radius}; the mesh sits at minus the half height (feet on
+-- the floor). Lobby round = the lobby body; match = the size picked on the board.
+local SHAPES = {["0point5"] = {0.30, 19.5, 2.6}, ["1point0"] = {0.60, 39.0, 5.1}, ["1point4"] = {0.84, 54.6, 7.0}, ["1point7"] = {1.05, 66.3, 10.0}}
+local LOBBY_SHAPE = {1.10, 75.0, 25.0}
+local function sizeKey(ps)
+    local key
     pcall(function()
         local n = ps.CurrentBodyClass:GetFName():ToString()
-        for k, v in pairs(SIZE) do if n:find(k, 1, true) then f = v end end
+        for k in pairs(SHAPES) do if n:find(k, 1, true) then key = k end end
     end)
-    return f
+    return key
 end
-local function applySize(ch)
+-- the shape of any body as it is now
+local function shapeOfBody(b)
+    local s
+    pcall(function()
+        local root, mesh = b.RootComponent, b.Mesh
+        if valid(root) and valid(mesh) then
+            s = {mesh.RelativeScale3D.X, root:GetUnscaledCapsuleHalfHeight(), root:GetUnscaledCapsuleRadius()}
+        end
+    end)
+    if s and (s[1] <= 0.05 or s[2] <= 1) then s = nil end
+    return s
+end
+GF.shapes = GF.shapes or {}       -- [gun body address] = the shape it must have
+local function shapeOf(ch)
+    local a = addr(ch)
+    if GF.shapes[a] then return GF.shapes[a] end
+    local l = (GF.linked or {})[a]            -- every machine: the hidden old body tells the size exactly
+    if l and valid(l.husk) then
+        local s = shapeOfBody(l.husk)
+        if s then GF.shapes[a] = s; return s end
+    end
+    if not GF.matchClock then return LOBBY_SHAPE end
     local ps; pcall(function() ps = ch.PlayerState end)
-    if not valid(ps) then return end
-    local f = sizeOf(ps)
-    local cur = 1.0
-    pcall(function() cur = ch:GetActorScale3D().X end)
-    if math.abs(cur - f) > 0.01 then pcall(function() ch:SetActorScale3D({X = f, Y = f, Z = f}) end) end
+    local k = valid(ps) and sizeKey(ps)
+    return k and SHAPES[k] or SHAPES["1point0"]
+end
+local MoverCls
+local function moverOf(ch)
+    local m; pcall(function() m = ch:GetMoverComponent() end)
+    if valid(m) then return m end
+    MoverCls = valid(MoverCls) and MoverCls or StaticFindObject("/Script/Mover.MoverComponent")
+    pcall(function() m = ch:GetComponentByClass(MoverCls) end)
+    return valid(m) and m or nil
+end
+-- every machine, every tick: the gun body's mesh is drawn as big as the hiding body was. Only the
+-- mesh: its pivot is at the feet, so it stays on the floor, the camera (on the mesh) comes down with
+-- it, and hits are traced against the mesh. The capsule is left alone: the game puts it back to
+-- its own size for seconds after a possess, and every resize pushed the body up into the air.
+local function applySize(ch)
+    if not isGunBody(ch) then return end
+    local ms = shapeOf(ch)[1]
+    pcall(function() if math.abs(ch:GetActorScale3D().X - 1) > 0.01 then ch:SetActorScale3D({X = 1, Y = 1, Z = 1}) end end)
+    local mesh = ch.Mesh
+    if not valid(mesh) then return end
+    local cur = 0; pcall(function() cur = mesh.RelativeScale3D.X end)
+    if math.abs(cur - ms) > 0.01 then
+        pcall(function() mesh:SetRelativeScale3D({X = ms, Y = ms, Z = ms}) end)
+        -- the mover re-applies the visual mesh transform it saw last: show it the new one
+        pcall(function() moverOf(ch):SetPrimaryVisualComponent(mesh) end)
+        GF.sizeFixes = (GF.sizeFixes or 0) + 1
+    end
 end
 
 -- ---------- spawns (server) ----------
@@ -345,23 +400,21 @@ local function pickSpawn(taken, exceptAddr)
     return {X = best.X, Y = best.Y, Z = best.Z, yaw = math.random() * 360}
 end
 
-local function spawnHunterAt(world, start, fallbackLoc, fallbackRot, f)
-    local loc, rot
-    if start then loc, rot = start, {Yaw = start.yaw or 0} else loc, rot = fallbackLoc, fallbackRot end
-    local h = world:SpawnActor(hunterClass(), {X = loc.X, Y = loc.Y, Z = loc.Z + 40 * f}, {Pitch = 0, Yaw = rot.Yaw, Roll = 0})
-    if valid(h) then
-        pcall(function() h:SetActorScale3D({X = f, Y = f, Z = f}) end)
-        GF.hp[addr(h)] = GF.cfg.maxHp
+-- start = a spawn point: drop in from a little above it. Otherwise take the old body's place: the
+-- gun body (capsule half height 90) stands on the floor the old body stood on.
+local function spawnHunterAt(world, start, fallbackLoc, fallbackRot, shape)
+    local loc, rot, z
+    if start then loc, rot, z = start, {Yaw = start.yaw or 0}, start.Z + 60
+    else      -- same feet height as the old body: its centre was its half height above the floor
+        loc, rot = fallbackLoc, fallbackRot
+        z = fallbackLoc.Z - ((shape and shape[2]) or 90) + 92
     end
-    return h
-end
-
-local function spawnHunterFor(ctrl, oldPawn, start)
-    local ps; pcall(function() ps = ctrl.PlayerState end)
-    local h = spawnHunterAt(oldPawn:GetWorld(), start, oldPawn:K2_GetActorLocation(), oldPawn:K2_GetActorRotation(), valid(ps) and sizeOf(ps) or 1.0)
-    if not valid(h) then log("spawn failed") return end
-    pcall(function() ctrl:Possess(h) end)
-    pcall(function() oldPawn:K2_DestroyActor() end)
+    local h = world:SpawnActor(hunterClass(), {X = loc.X, Y = loc.Y, Z = z}, {Pitch = 0, Yaw = rot.Yaw, Roll = 0})
+    if valid(h) then
+        GF.hp[addr(h)] = GF.cfg.maxHp
+        if shape then GF.shapes[addr(h)] = shape end
+        applySize(h)
+    end
     return h
 end
 
@@ -424,13 +477,15 @@ local function setPhaseLocal(p, secs)
     if p == MODEOFF then GF.modeOn = false; p = IDLE else GF.modeOn = true end
     GF.phase = p
     GF.phaseEnd = now() + (secs or 0)
-    if p == HIDE then GF.kills = {}; GF.hits = {} end
+    if p == HIDE then GF.kills = {}; GF.hits = {}; GF.shapes = {} end    -- addresses get reused by new bodies
     GF.matchClock = false
     pcall(function() GF.matchClock = p ~= IDLE and gameState().MainGamePhase ~= 0 end)
     local pc = localPC(); local me = pc and pc.Pawn
     if isHunter(me) then
         if p == HIDE then setView(me, "TPS") elseif p == FIGHT then setGunVisible(me, true); setAmmo(me, true); setView(me, "FPS") end
     end
+    GF.viewUntil = msNow() + 1500; GF.posing = nil
+    if p ~= FIGHT then GF.dance = nil end
     if p == ENDP then
         local best, bestN = nil, -1
         for n, k in pairs(GF.kills) do if k > bestN then best, bestN = n, k end end
@@ -515,6 +570,12 @@ local function kill(victim, shooter)
     local a = addr(victim)
     GF.dead[a] = true
     log("KILL " .. victim:GetFName():ToString() .. " by " .. shooter:GetFName():ToString())
+    -- who to respawn: read before the ragdoll, which lets go of the controller
+    local ctrl, vps0; pcall(function() ctrl = victim.Controller end)
+    pcall(function() vps0 = victim.PlayerState end)
+    if not valid(vps0) then pcall(function() vps0 = victim.LastMyPlayerState end) end
+    if not valid(ctrl) and valid(vps0) then pcall(function() ctrl = vps0:GetOwner() end) end
+    local shape = GF.shapes[a] or shapeOf(victim)
     pcall(function() victim:Ragdoll() end)
     pcall(function() victim:SpawnDeathSplash() end)
     local logged = false
@@ -526,7 +587,6 @@ local function kill(victim, shooter)
     end)
     if not logged then pcall(function() addKill(nameOf(shooter.PlayerState)) end) end   -- bots: counted on the host only
     -- respawn: everything needed is captured now, the ragdolled body may be gone by then
-    local ctrl; pcall(function() ctrl = victim.Controller end)
     local bt = GF.botSet[a]
     local world; pcall(function() world = victim:GetWorld() end)
     local loc = locOf(victim)
@@ -543,25 +603,26 @@ local function kill(victim, shooter)
             end
             return
         end
+        if not valid(ctrl) and valid(vps0) then pcall(function() ctrl = vps0:GetOwner() end) end
         if not valid(ctrl) then
+            log("respawn skipped: no controller (player left?)")
             if valid(victim) then pcall(function() victim:K2_DestroyActor() end) end
             return
         end
         local ok, e = pcall(function()
             local nb
             if inRound then
-                local ps = ctrl.PlayerState
-                nb = spawnHunterAt(world, pickSpawn(nil, a), loc or {X = 0, Y = 0, Z = 0}, {Pitch = 0, Yaw = 0, Roll = 0},
-                    valid(ps) and sizeOf(ps) or 1.0)
+                nb = spawnHunterAt(world, pickSpawn(nil, a), loc or {X = 0, Y = 0, Z = 0}, {Pitch = 0, Yaw = 0, Roll = 0}, shape)
             else      -- the round ended meanwhile: back to the normal body
                 local l = loc or {X = 0, Y = 0, Z = 0}
-                nb = world:SpawnActor(ctrl.PlayerState.CurrentBodyClass, {X = l.X, Y = l.Y, Z = l.Z + 40}, {Pitch = 0, Yaw = 0, Roll = 0})
+                nb = world:SpawnActor(GF.bodyClass(ctrl.PlayerState), {X = l.X, Y = l.Y, Z = l.Z + 60}, {Pitch = 0, Yaw = 0, Roll = 0})
             end
             if valid(nb) then
                 ctrl:Possess(nb)
                 if valid(victim) then victim:K2_DestroyActor() end
                 if inRound then GF.hp[addr(nb)] = GF.cfg.maxHp end
-            else log("respawn failed") end
+                log("respawned " .. ctrl:GetFName():ToString() .. (inRound and "" or " (round over: normal body)"))
+            else log("respawn failed: spawn") end
         end)
         if not ok then log("respawn error " .. tostring(e)) end
     end)
@@ -744,7 +805,7 @@ local function makeHud()
     local s1 = cv:AddChildToCanvas(bar); s1:SetPosition({X = 60, Y = 985}); s1:SetSize({X = 420, Y = 30})
     local hpText = text("GF_HPText2", 66, 948)
     local hint = text("GF_Hint2", 60, 1028, 18)
-    hint:SetText(FText("[E] DODGE POSE    [R] HOLD: POSE WHEEL"))
+    hint:SetText(FText("[E] DODGE POSE"))
     local phase, ps = text("GF_Phase", 0, 215, 26)
     pcall(function() ps:SetAnchors({Minimum = {X = 0.5, Y = 0}, Maximum = {X = 0.5, Y = 0}}); ps:SetAlignment({X = 0.5, Y = 0}) end)
     local rows = {}
@@ -864,39 +925,41 @@ local function playMontage(pawn, m)
 end
 local function stopMontage(pawn, m)
     if not pcall(function() pawn.BPC_PlayMontageOnline:Stop(pawn.Mesh, m, true) end) then
-        pcall(function() pawn.Mesh:GetAnimInstance():Montage_Stop(0.1, m) end)
+        pcall(function() local ai = pawn.Mesh:GetAnimInstance(); if valid(ai) then ai:Montage_Stop(0.1, m) end end)
     end
 end
-
-GF.poseBusy = false
-function GF.Pose()
-    if GF.poseBusy or GF.phase == IDLE then return end
-    local pc = localPC(); local pawn = pc and pc.Pawn
-    if not isHunter(pawn) then return end
-    local m = randomPose(); if not valid(m) then return end
-    GF.dance = nil
-    GF.poseBusy = true
-    playMontage(pawn, m)
-    later(math.floor(GF.cfg.poseSec * 1000), function()
-        do
-            if valid(pawn) then stopMontage(pawn, m) end
-            later(math.floor(GF.cfg.poseLockSec * 1000), function() GF.poseBusy = false end)
-        end
-    end)
+-- after an emote the arms hold the gun again (the game only replays this when crouching)
+local GUN_POSE = "/Game/3Dmodel/cLeon/charactor/paintman/makeanimation/animation/AM_haveGun.AM_haveGun"
+local function gunPose(pawn)
+    if not isGunBody(pawn) then return end
+    local m = StaticFindObject(GUN_POSE)
+    if not valid(m) then pcall(function() m = LoadAsset(GUN_POSE) end) end
+    if valid(m) then playMontage(pawn, m) end
 end
 
--- R: dance a random emote to the end; shooting (or E) cancels it
-function GF.Dance(n)
-    if GF.poseBusy or GF.phase == IDLE then return end
+-- E (fight): a quick dodge pose; the gun drops for that moment in first person, the others see the pose.
+-- Locked by time, so nothing can leave it stuck.
+GF.poseUntil = 0
+function GF.Pose()
+    if GF.phase ~= FIGHT and GF.phase ~= HIDE then return end
+    if msNow() < (GF.poseUntil or 0) then return end
     local pc = localPC(); local pawn = pc and pc.Pawn
-    if not isHunter(pawn) then return end
-    local m = n and loadPose(POSES[n]) or randomPose(); if not valid(m) then return end
+    if not isGunBody(pawn) or GF.dead[addr(pawn)] then return end
+    if GF.dance then GF.StopDance() end
+    local m = randomPose(); if not valid(m) then log("pose: animation missing"); return end
+    local poseMs = math.floor(GF.cfg.poseSec * 1000)
+    GF.poseUntil = msNow() + poseMs + math.floor(GF.cfg.poseLockSec * 1000)
+    GF.posing = {pawn = pawn, m = m}
     playMontage(pawn, m)
-    local token = {}
-    GF.dance = {pawn = pawn, m = m, token = token}
-    local len = 5.0; pcall(function() len = m:GetPlayLength() end)
-    later(math.floor(len * 1000), function()
-        if GF.dance and GF.dance.token == token then GF.dance = nil end
+    setGunVisible(pawn, false)
+    later(poseMs, function()
+        GF.posing = nil
+        pcall(function()
+            if valid(pawn) then
+                stopMontage(pawn, m)
+                if GF.phase ~= HIDE then setGunVisible(pawn, true); gunPose(pawn) end
+            end
+        end)
     end)
 end
 
@@ -931,7 +994,6 @@ function GF.CloseWheel(play)
     pcall(function() wh.w:RemoveFromParent() end)
     pcall(function() wh.pc:SetIgnoreLookInput(false) end)
     local n = play and idx and idx >= 0 and WHEEL_PAGES[wh.page][idx + 1] or nil
-    if n and n > 0 then GF.Dance(n) end
 end
 
 function GF.WheelPoll()
@@ -948,15 +1010,15 @@ function GF.WheelPoll()
 end
 
 function GF.OpenWheel()
-    if GF.wheel or GF.phase == IDLE then return end
+    if GF.wheel or GF.phase ~= HIDE then return end              -- R only while hiding, never in the fight
     local pc = localPC(); local pawn = pc and pc.Pawn
     if not isHunter(pawn) or GF.dead[addr(pawn)] then return end
     local cls = StaticFindObject(WHEEL_CLASS)
     if not valid(cls) then pcall(function() LoadAsset("/Game/UI/LINK/WBP_EmoteMenu") end); cls = StaticFindObject(WHEEL_CLASS) end
-    if not valid(cls) then GF.Dance(); return end          -- no wheel available: random dance as before
+    if not valid(cls) then return end
     local w
     pcall(function() w = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):Create(pawn, cls, pc) end)
-    if not valid(w) then GF.Dance(); return end
+    if not valid(w) then return end
     GF.wheel = {w = w, pc = pc, pawn = addr(pawn), page = GF.wheelPage or 1}
     fillWheel()
     pcall(function() w:AddToViewport(60) end)
@@ -968,18 +1030,21 @@ function GF.OpenWheel()
     end)
 end
 
+-- a pose held over from the hide phase ends with the first shot (left mouse); the camera, third
+-- person while holding it, goes back to first person
 function GF.StopDance()
     local d = GF.dance
     if not d then return end
     GF.dance = nil
-    if valid(d.pawn) then stopMontage(d.pawn, d.m) end
+    if valid(d.pawn) then pcall(function() stopMontage(d.pawn, d.m); gunPose(d.pawn) end) end
+    if d.view and valid(d.pawn) and GF.phase == FIGHT then setView(d.pawn, "FPS") end
 end
 
 -- ---------- bots (host) ----------
 -- Bots are unpossessed Hunter bodies: practice targets, they do not move or shoot.
 GF.botSet = GF.botSet or {}
 local function spawnBot(world, start)
-    local b = spawnHunterAt(world, start, {X = 0, Y = 0, Z = 0}, {Pitch = 0, Yaw = 0, Roll = 0}, 1.0)
+    local b = spawnHunterAt(world, start, {X = 0, Y = 0, Z = 0}, {Pitch = 0, Yaw = 0, Roll = 0}, nil)
     if not valid(b) then return end
     local bt = {pawn = b}
     GF.bots[#GF.bots + 1] = bt
@@ -1023,11 +1088,31 @@ end
 
 -- ---------- host controls ----------
 local BODY = "/Game/BluePrints/cLeon/BP_FirstPersonCharacter_cLeon_Character.BP_FirstPersonCharacter_cLeon_Character_C"
+-- the body a player hides in. In a match the game spawns its own hiding class for the board's mode
+-- and size (e.g. Survivor_Default_Cube_1point7): use the class of a hider already on the map with
+-- the same size, then the picked class; a hunter's pick can be a hunter class, never use that.
 local function bodyClass(ps)
+    local main = 0; pcall(function() main = gameState().MainGamePhase end)
+    if main == 0 then return StaticFindObject(BODY) end          -- lobby: everybody wears the lobby body
     local cls; pcall(function() cls = ps.CurrentBodyClass end)
-    if valid(cls) and cls:GetFName():ToString() ~= HUNTER_SHORT then return cls end
-    return StaticFindObject(BODY)
+    local pick = valid(cls) and cls:GetFName():ToString() or ""
+    if isHunterName(pick) then pick = "" end
+    local key = sizeKey(ps)
+    local any
+    for _, c in ipairs(FindAllOf(CLEON_CHAR) or {}) do
+        if valid(c) and not isHunter(c) then
+            local k = c:GetClass()
+            local n = k:GetFName():ToString()
+            if n:find("_Survivor_", 1, true) then
+                if key and n:find(key, 1, true) then return k end
+                any = any or k
+            end
+        end
+    end
+    if pick ~= "" then return cls end
+    return any or StaticFindObject(BODY)
 end
+GF.bodyClass = bodyClass
 -- a player's normal body (the size they picked) instead of their gun body
 local function spawnBodyFor(pc, old, start)
     local l, r = locOf(old), {Yaw = 0}
@@ -1064,17 +1149,41 @@ GF.bodyAll = bodyAll
 -- fight phase: every normal body becomes a gun body where it stands. The old body stays, hidden
 -- and frozen, owned by the gun body: every machine dresses the gun body in its paint textures.
 GF.husks = GF.husks or {}
+-- the emote a body is playing right now (R while hiding), with how far it got
+local function activeEmote(pawn)
+    local m, pos
+    pcall(function()
+        local mesh = pawn.Mesh
+        if not valid(mesh) then return end
+        local ai = mesh:GetAnimInstance()
+        if not valid(ai) then return end
+        m = ai:GetCurrentActiveMontage()
+        if valid(m) then pos = ai:Montage_GetPosition(m) end
+    end)
+    if valid(m) and not m:GetFName():ToString():lower():find("gun", 1, true) then return m, pos end
+end
 local function armOne(pc, pawn)
     local ps; pcall(function() ps = pc.PlayerState end)
-    local f = valid(ps) and sizeOf(ps) or 1.0
+    local shape
+    if isHunter(pawn) then                                -- a game hunter still in the lobby: the size it picked
+        local k = valid(ps) and sizeKey(ps)
+        shape = GF.matchRound and (k and SHAPES[k] or SHAPES["1point0"]) or LOBBY_SHAPE
+    else shape = shapeOfBody(pawn) end
     local l = locOf(pawn)
     local s = (l and GF.matchRound and GF.InLobby(l)) and pickSpawn() or nil
     local r = {Yaw = 0}; pcall(function() r = pawn:K2_GetActorRotation() end)
+    local em, emPos = activeEmote(pawn)
     pcall(function() pawn:SetActorEnableCollision(false) end)
-    local h = spawnHunterAt(pawn:GetWorld(), s, l or {X = 0, Y = 0, Z = 0}, r, f)
+    local h = spawnHunterAt(pawn:GetWorld(), s, l or {X = 0, Y = 0, Z = 0}, r, shape)
     if not valid(h) then pcall(function() pawn:SetActorEnableCollision(true) end); log("arm failed"); return end
     makeLoud(h)
     pcall(function() pc:Possess(h) end)
+    -- still holding a pose from the hide phase: keep holding it in the gun body until they shoot
+    if em and not s then
+        playMontage(h, em)
+        if emPos then pcall(function() local ai = h.Mesh:GetAnimInstance(); if valid(ai) then ai:Montage_SetPosition(em, emPos) end end) end
+        if GF.debug then log("pose kept " .. em:GetFName():ToString()) end
+    end
     if s then
         pcall(function() pawn:K2_DestroyActor() end)        -- came from the lobby: nothing to keep
     else
@@ -1089,7 +1198,7 @@ end
 function GF.ArmAll()
     for _, pc in ipairs(FindAllOf("PlayerController") or {}) do
         local pawn = pc.Pawn
-        if valid(pawn) and not isHunter(pawn) then armOne(pc, pawn) end
+        if valid(pawn) and not isGunBody(pawn) then armOne(pc, pawn) end
     end
 end
 function GF.ClearHusks()
@@ -1119,6 +1228,14 @@ local function driveGameClock()
     -- hold whichever is running above zero so the game never moves on while our round is going
     pcall(function()
         local main = gs.MainGamePhase
+        -- the game ended the match by itself (the hunter left, ...): end our round with it instead of
+        -- holding its result screen open and re-arming the spectators it makes
+        if (GF.phase == FIGHT or GF.phase == HIDE) and main ~= 1 and main ~= 2 then
+            log("game ended the match (phase " .. tostring(main) .. "): round over")
+            GF.held = nil
+            GF.EndRound()
+            return
+        end
         local cur
         if main == 1 then cur = gm.HunterWaitTime elseif main == 2 then cur = gm.CurrentTimer elseif main == 3 then cur = gm.CheckAnswersTime end
         -- the game skipped ahead (everybody pressed Y): while hiding that starts the fight; while fighting it is ignored
@@ -1203,7 +1320,7 @@ function GF.DisarmAll()
     if not amHost() then return end
     for _, pc in ipairs(FindAllOf("PlayerController") or {}) do
         local pawn = pc.Pawn
-        if isHunter(pawn) then spawnBodyFor(pc, pawn, nil) end
+        if isGunBody(pawn) then spawnBodyFor(pc, pawn, nil) end
     end
     GF.ClearHusks()
     GF.DropAnchor()
@@ -1306,8 +1423,11 @@ local function followMatch()
             local g = gameState(); local m; pcall(function() m = g.MainGamePhase end)
             if GF.modeOn and GF.phase ~= HIDE and GF.phase ~= FIGHT and not GF.sending and m == 1 then GF.StartRound(true) end
         end)
-    elseif main == 2 and GF.matchRound and GF.phase == ENDP then
-        pcall(function() gameMode().CurrentTimer = 1 end)       -- our round is over: skip the search
+    elseif main == 2 and GF.matchRound and GF.phase == ENDP and GF.searchSkipped ~= GF.round then
+        -- our round is over: skip the search. Once only: writing 1 on every tick held the game's
+        -- clock at 1 for the whole end screen (~36 s) before it moved on.
+        GF.searchSkipped = GF.round
+        pcall(function() local gm = gameMode(); if gm.CurrentTimer > 1 then gm.CurrentTimer = 1 end end)
     elseif main == 0 and prev and prev ~= 0 and GF.matchRound then
         if GF.phase == HIDE or GF.phase == FIGHT then GF.EndRound() end
         GF.matchRound = false
@@ -1333,7 +1453,7 @@ function GF.Tick()
     if world ~= GF.worldAddr then
         GF.worldAddr = world; GF.settle = 0
         GF.hud = nil; GF.lastPawn = nil; GF.gunHidden = {}; GF.ammoSaved = {}; GF.bots = {}; GF.botSet = {}
-        GF.linked = {}; GF.husks = {}; GF.loud = {}; GF.relays = {}; GF.sending = nil; GF.anchor = nil
+        GF.linked = {}; GF.husks = {}; GF.loud = {}; GF.relays = {}; GF.sending = nil; GF.anchor = nil; GF.shapes = {}
         -- a new world = joined or left a room (matches run in the lobby's world). Nothing from the old
         -- room may carry over: a client that left mid-round would keep hiding everybody, and someone
         -- who hosted Gunfight would show it in a friend's normal room. Clients turn on again from the
@@ -1369,18 +1489,27 @@ function GF.Tick()
         and pawn:GetClass():GetFName():ToString():find("cLeon_Character", 1, true) then
         GF.hostDecided = true; GF.modeOn = savedModeOn()
     end
-    if isHunter(pawn) and GF.lastPawn ~= addr(pawn) then
+    if isGunBody(pawn) and GF.lastPawn ~= addr(pawn) then
         GF.lastPawn = addr(pawn)
-        GF.dance = nil
-        if GF.phase == HIDE or GF.cfg.forceTps then setView(pawn, "TPS") end
-    elseif not isHunter(pawn) then GF.lastPawn = nil end
-    if isHunter(pawn) then
+        GF.dance = nil; GF.posing = nil
+        GF.viewUntil = msNow() + 1500          -- the game may flip the camera right after a spawn
+        GF.adoptUntil = msNow() + 3000         -- a pose held over from hiding arrives a moment later
+    elseif not isGunBody(pawn) then GF.lastPawn = nil end
+    if isGunBody(pawn) then
         -- a gun body never paints (F flips the camera and the cursor): close it straight away
         if GF.phase ~= IDLE then pcall(function() if pawn.IsPaintMode then pawn:PaintModeCancel() end end) end
-        -- the game may switch the camera on spawn / match start: hold third person while hiding, first person while fighting
-        if GF.phase == HIDE then setView(pawn, "TPS") elseif GF.phase == FIGHT then setView(pawn, "FPS") end
+        -- a pose held over from the hide phase: keep holding it, third person, until the first shot
+        if GF.phase == FIGHT and not GF.dance and not GF.posing and GF.adoptUntil and msNow() < GF.adoptUntil then
+            local m = activeEmote(pawn)
+            if m then GF.dance = {pawn = pawn, m = m, view = true}; GF.adoptUntil = nil; setView(pawn, "TPS") end
+        end
+        -- the camera is set when the body or the phase changes; after that it is the player's
+        -- (right mouse switches first/third person; forcing it every tick fought that)
+        if GF.viewUntil and msNow() < GF.viewUntil and not (GF.dance and GF.dance.view) then
+            if GF.phase == HIDE or GF.cfg.forceTps then setView(pawn, "TPS") elseif GF.phase == FIGHT then setView(pawn, "FPS") end
+        end
         if GF.phase == HIDE then setGunVisible(pawn, false); setAmmo(pawn, false)
-        elseif GF.gunHidden[addr(pawn)] or GF.ammoSaved[addr(pawn)] ~= nil then setGunVisible(pawn, true); setAmmo(pawn, true) end
+        elseif not GF.posing and (GF.gunHidden[addr(pawn)] or GF.ammoSaved[addr(pawn)] ~= nil) then setGunVisible(pawn, true); setAmmo(pawn, true) end
     end
     -- host: nobody fires during the hide phase
     if GF.phase == HIDE and valid(pawn) and isServer(pawn) then
@@ -1404,7 +1533,7 @@ function GF.Tick()
         for _, c in ipairs(FindAllOf("PlayerController") or {}) do
             local p = c.Pawn
             if valid(p) and not GF.dead[addr(p)] then
-                if arming and not isHunter(p) then
+                if arming and not isGunBody(p) then
                     if armOne(c, p) then log("armed " .. c:GetFName():ToString()) end
                 elseif hiding and isHunter(p) then
                     local l = locOf(p)
@@ -1438,6 +1567,13 @@ if not GF.keysV3 and not GF.flags.nokeys then
     bind(Key.F7, function() GF.Toggle() end)
     bind(Key.F8, function() if GF.modeOn and amHost() then GF.ArmAll() end end)
     bind(Key.F9, function() GF.AddBots(2) end)
+    -- test only (word "test" in gf_flags.txt): F6 = the host dies, to check the respawn
+    if GF.flags.test then
+        bind(Key.F6, function()
+            local pc = localPC(); local p = pc and pc.Pawn
+            if isGunBody(p) and isServer(p) and GF.phase == FIGHT and not GF.dead[addr(p)] then kill(p, p) end
+        end)
+    end
     bind(Key.E, function() GF.Pose() end)
     bind(Key.F, function()
         later(40, function()
@@ -1494,4 +1630,4 @@ function GF.checkUpdate()
     elseif st:find("^nowrite") then GF.updateMsg = "GUNFIGHT MOD: UPDATE BLOCKED (NO WRITE ACCESS) - ASK THE HOST FOR THE NEW ZIP" end
 end
 
-log("loaded v6 (Gunfight board mode, windowless auto update, room-change reset)")
+log("loaded v8 (gun body = hiding size, respawn fix, hunter hides too, clock fix, R hide only, held pose)")
